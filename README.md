@@ -21,20 +21,21 @@ node forkfile.mjs compare examples/pump.fork -o plans
 | `auto` | 111.91 ft | 90,933 | 74.75 kWh |
 | `run` | 127.99 ft | 331,951 | 288.33 kWh |
 
-**Pick your own pump speed.** Set a fixed multiple of nominal speed from 0.900 to 1.100. The operator overrides the automatic triggers for three hours. Pipe one answer as text. The same file works for every value.
+**Pick your own pump speed.** Set a fixed multiple of nominal speed from 0.900 to 1.100. The operator overrides the automatic triggers for three hours. Try several answers from the same midnight with one line per branch. Repeating an answer runs a fresh copy.
 
 ```sh
-printf 'speed=0.953\n' | node forkfile.mjs resume examples/pump.fork --stdin -o slow
-printf 'speed=1.025\n' | node forkfile.mjs resume examples/pump.fork --stdin -o fast
-printf 'speed=0.953\n' | node forkfile.mjs resume examples/pump.fork --stdin -o slow-again
-cmp slow/files/tank.csv slow-again/files/tank.csv
+printf 'speed=0.953\nspeed=1.025\nspeed=0.953\n' | node forkfile.mjs compare examples/pump.fork --stdin -o speeds
+cmp speeds/1/files/tank.csv speeds/3/files/tank.csv
 ```
 
 At 95.3% speed the tank reaches **125.84 ft** on **251.15 kWh**. At 102.5% it reaches **129.10 ft** on **308.53 kWh**. The comparison after returning to 95.3% should be silent.
 
-Use a choice name to try just one preset.
+Custom branches are numbered from 1 in input order. The reader opens the checkpoint once and expands the history once for the group. It runs one branch at a time by default. For expensive simulations, put `--jobs 4` before `--stdin` to run up to four at once. This can use more memory and may cost more time for short simulations. The reader limits jobs to the number of inputs and Node’s estimate of available CPUs.
+
+Use `resume` for one answer or one preset.
 
 ```sh
+printf 'speed=0.953\n' | node forkfile.mjs resume examples/pump.fork --stdin -o slow
 node forkfile.mjs resume examples/pump.fork stop -o again
 cmp plans/stop/files/tank.csv again/files/tank.csv
 ```
@@ -79,6 +80,17 @@ printf 'slide=8.5\n' | node forkfile.mjs resume third.fork --stdin -o custom
 ```
 
 Use `relay` for **one** answer followed by another question. Use `resume` to finish, or `compare` when every named answer finishes. For a series of remaining decisions, pipe all the lines to `resume FILE.fork --stdin -o NEW_DIRECTORY`. Each handoff contains the complete running state, including earlier history. It works offline without any previous file. Keep an earlier file to change an earlier answer.
+
+**Compare whole sequences.** Give `--inputs` one file per branch, each with all remaining answers. The third branch here repeats the first.
+
+```sh
+printf 'slide=11.25\nslide=6.125\nslide=8.5\n' > a.txt
+printf 'slide=14\nslide=0\nslide=14\n' > b.txt
+node forkfile.mjs compare examples/trays.fork --jobs 2 --inputs a.txt b.txt a.txt -o routes
+cmp routes/1/files/positions.csv routes/3/files/positions.csv
+```
+
+`compare --stdin` needs a final newline on every answer. `--inputs` sends each file exactly as written, including binary data for byte-stream programs. A rejected answer is identified by number. Other branches can still finish. A failed comparison exits with an error, so check the [reports and limits](FORMAT.md#comparing-custom-inputs) before using partial output.
 
 **How much history fits?** The [eight-interval heat model](examples/README.md#eight-heater-decisions-with-a-long-history) records 256 temperatures per second in one open file. Every handoff keeps every reading. The final log leaves just 4,096 bytes for all other files and both output streams under the 16 MiB limit. Compression does not raise the limit. For inexpensive models with long logs, sending the inputs and rerunning can be faster and smaller.
 
@@ -165,8 +177,8 @@ node tests/check.mjs --build
 node tests/measure.mjs pump.wasm examples/pump/case.json examples/pump.fork speed=0.953
 ```
 
-The default suite checks all three saved simulations, multiple handoffs, new decisions, divergence and return, malformed inputs, symlinks and failed writes. The build test holds distinct values in nested calls, consumes and unlinks an input before capture, then tests decisions chosen after capture. It checks the three-tray handoff against freshly built uninterrupted runs. A separate fixture creates nested questions dynamically and exercises memory growth, open file offsets, buffered writes, guest and host random state, logical time and failure cases.
+The default suite checks all three saved simulations, multiple handoffs, custom comparisons, divergence and return, output isolation, malformed inputs, symlinks and worker failure. The build test holds distinct values in nested calls, consumes and unlinks an input before capture, then tests decisions chosen after capture. It checks the three-tray handoff against freshly built uninterrupted runs. A separate fixture creates nested questions dynamically and exercises memory growth, open file offsets, buffered writes, guest and host random state, logical time and failure cases.
 
-The build suite also checks all seven handoffs of the heat model, an exact 16 MiB output and an extra byte on each output channel. A [journal fixture](tests/revise.c) corrects old records across block boundaries, truncates and regrows the file, appends through another descriptor and carries both output streams through repeated handoffs.
+The build suite also checks binary inputs, failed writes, all seven handoffs of the heat model, an exact 16 MiB output and an extra byte on each output channel. A [journal fixture](tests/revise.c) corrects old records across block boundaries, truncates and regrows the file, appends through another descriptor and carries both output streams through repeated handoffs.
 
 The one-shot measurement tests every named decision plus each optional answer after the checkpoint path. It alternates full runs and resumptions in fresh processes, comparing both streams and every file. Use whole-process `wall` for recipient latency. Internal times omit launch, output writes and shutdown. Resuming saves simulation work but adds decoding, instantiation and stack restoration. A compressed model and its inputs may be smaller, and a short native rerun may be faster. The main benefit is arriving at the same running decision with the warmup already complete.

@@ -152,6 +152,71 @@ function piped(input, ...args) {
   return command(process.execPath, [cli, ...args], 0, input).stdout
 }
 
+function customInputs() {
+  const answer = 'speed=0.953\n', other = 'speed=1.025\r\n'
+  const file = 'pump.fork'
+  const original = read(file)
+  const batch = (...args) => [cli, 'compare', file, ...args, '--stdin', '-o']
+  const input = answer + other + answer
+  const serial = piped(input, ...batch().slice(1), 'series')
+  assert.match(serial, /1  →[^]*125\.84 ft[^]*2  →[^]*129\.10 ft[^]*3  →[^]*125\.84 ft/)
+  assert.match(serial, /Files that differ  ·  tank.csv/)
+  const many = command(process.execPath, [...batch('--jobs','4'),'many'], 0, input, {PATH:path('absent')})
+  assert.equal(many.stdout, serial.replace('Saved in series', 'Saved in many'))
+  for (const [i, single] of ['pump-custom','pump-custom-other','pump-custom'].entries()) {
+    const name = 'many/'+(i+1)
+    compare(name,'series/'+(i+1))
+    compare(name,single)
+    const report = json(name+'/report.json')
+    const control = json(single+'/report.json')
+    assert.equal(report.inputIndex,i+1)
+    for (const k of ['source','mode','choice','files','stdoutBefore','stdoutAfter','rng','ticks','hostCalls'])
+      assert.deepEqual(report[k],control[k])
+  }
+  write('many/1/files/tank.csv','changed')
+  compare('many/3','series/1')
+  assert.match(fails('compare',file,'--stdin','-o','many'), /Already exists/)
+  assert.equal(read('many/1/files/tank.csv').toString(),'changed')
+  const rejected = (text, pattern, ...args) => {
+    const p = command(process.execPath,[...batch(...args),'unused'],1,text)
+    assert.match(p.stderr,pattern)
+    assert.ok(!fs.existsSync(path('unused')))
+  }
+  rejected('',/at least one/)
+  rejected(answer+'bad',/Input 2.*newline/)
+  for (const line of ['\n','\r\n','a\0\n','a\rb\n']) rejected(answer+line,/Input 2.*nonempty/)
+  for (const n of ['0','-1','5','1.5','two']) rejected(input,/--jobs/,'--jobs',n)
+  rejected(answer.repeat(257),/256 inputs/)
+  const oversized = 'z'.repeat(1024*1024)+'\n'
+  rejected(oversized,/exceeds 1 MiB/)
+  assert.match(command(process.execPath,[cli,'resume',file,'--stdin','-o','unused'],1,oversized).stderr,
+    /Decision exceeds 1 MiB/)
+  fs.symlinkSync('pump.fork', path('alias'))
+  assert.match(fails('compare',file,'--inputs','pump.fork','alias','-o','unused'),/regular file/)
+  assert.ok(!fs.existsSync(path('unused')))
+  const failed = command(process.execPath,[...batch('--jobs','2'),'partial'],1,
+    answer+'speed=9\n'+other+'speed=bad\n'+answer)
+  assert.match(failed.stderr,/Input 2 failed.*Guest exited[^]*Input 4 failed.*Guest exited[^]*3 of 5 inputs completed/)
+  assert.doesNotMatch(failed.stdout,/Saved in|Files that differ/)
+  assert.deepEqual(fs.readdirSync(path('partial')).sort(),['1','3','5'])
+  for (const [i,j] of [[1,1],[3,2],[5,3]]) compare('partial/'+i,'series/'+j)
+  // A stopped worker must not be counted as a successful empty set.
+  write('worker-exit.mjs', `
+    import os from 'node:os'
+    import {syncBuiltinESMExports} from 'node:module'
+    import {isMainThread} from 'node:worker_threads'
+    if (!isMainThread) process.exit(17)
+    os.availableParallelism = () => 2
+    syncBuiltinESMExports()
+  `)
+  const stopped = command(process.execPath,['--import','./worker-exit.mjs',...batch('--jobs','2'),'aborted'],1,input)
+  assert.match(stopped.stderr,/Cannot confirm inputs 2.*exit 17/)
+  assert.doesNotMatch(stopped.stdout,/Saved in/)
+  compare('aborted/1','series/1')
+  assert.deepEqual(read(file),original)
+  console.log('Custom choices, repeated input, isolated outputs, invalid decisions and worker failure passed')
+}
+
 function relayFixture(build) {
   build(join(root, 'tests/relay.c'), 'relay.wasm')
   const spec = {title:'Nested decisions', moment:'Continue or stop?', input:'lines',
@@ -258,6 +323,13 @@ function relayExample() {
     assert.equal(json(name+'/report.json').rng, 1553102460)
     assert.ok(json(name+'/report.json').hostCalls < json('all-'+choice+'/report.json').hostCalls)
   }
+  const choices = Object.entries(records[0].spec.choices)
+  for (const [name,line] of choices) write('route-'+name, first+second+line)
+  run('compare','trays.fork','--jobs','2','--inputs',...choices.map(([n]) => 'route-'+n),'-o','routes')
+  for (const [i,[name]] of choices.entries()) compare('routes/'+(i+1), 'ends/'+name)
+  write('bad-route',first+second+'cut')
+  assert.match(fails('compare','trays.fork','--inputs','route-hold','bad-route','-o','unused'),/Input 2.*newline/)
+  assert.ok(!fs.existsSync(path('unused')))
   next('trays.fork', 'slide=11.25\r\n', 'crlf')
   assert.equal(unpack(read('crlf')).state.offset, first.length+1)
   assert.deepEqual(unpack(read('crlf')).entries, records[1].entries)
@@ -367,6 +439,14 @@ function historyLimit(build) {
   assert.match(error.stderr, /Output full/)
   assert.ok(!fs.existsSync(path('failed/report.json')))
   assert.equal(error.stdout, '')
+  const fault = command(process.execPath,
+    ['--import','./failed-write.mjs',cli,'compare','filled.fork','--jobs','2','--stdin','-o','disk'],1,'=\n=\n')
+  assert.match(fault.stderr,/Input 1 failed.*Output full[^]*Input 2 failed.*Output full[^]*0 of 2/)
+  assert.doesNotMatch(fault.stdout,/Saved in/)
+  for (const n of [1,2]) assert.ok(!fs.existsSync(path('disk/'+n+'/report.json')))
+  const invalid = command(process.execPath,[cli,'compare','short.fork','--stdin','-o','unused'],1,'=\n=\n')
+  assert.match(invalid.stderr,/Incorrect history block length/)
+  assert.ok(!fs.existsSync(path('unused')))
   assert.deepEqual(original, read('limit.fork'))
   assert.deepEqual(filled, read('filled.fork'))
   console.log('Truncate, zero fill, independent cursors, vectored writes, exact limit and one extra byte passed')
@@ -462,6 +542,14 @@ function revisions(build) {
     compare('revisions/'+name,name+'-direct')
     assert.equal(json('revisions/'+name+'/report.json').rng, json(name+'-direct/report.json').rng)
   }
+  for (const [source, text, dest] of [['rev-3','S\nN\nN\nS\n','edits'],
+    ['rev-v1', ['S','N','N','S'].map(x => prefix+x+'\n'), 'inline']]) {
+    if (Array.isArray(text)) {
+      text.forEach((bytes,i) => write('edit-'+i,bytes))
+      run('compare',source,'--jobs','2','--inputs',...text.map((_,i) => 'edit-'+i),'-o',dest)
+    } else piped(text,'compare',source,'--jobs','2','--stdin','-o',dest)
+    for (const [i,name] of ['south','north','north','south'].entries()) compare(dest+'/'+(i+1),name+'-direct')
+  }
   assert.notDeepEqual(read('revisions/north/files/journal'), read('revisions/south/files/journal'))
   for (const name of ['files/journal','stdout','stderr']) {
     assert.deepEqual(read('siblings/'+name), read('revisions/north/'+name))
@@ -534,6 +622,21 @@ function fixture() {
     pipe(['resume', fork, '--stdin', '-o', x+'new'])
     pipe(['run', 'state.wasm', 'case.json', '--stdin', '-o', x+'direct'])
     compare(x+'new', x+'direct')
+    // Include NUL, LF and invalid UTF-8 in an exact byte stream.
+    const binary = Buffer.concat([Buffer.of(67,0,10,255), randomBytes(13)])
+    write('binary',binary)
+    write('text','C'+token)
+    command(process.execPath,[cli,'run','state.wasm','case.json','--stdin','-o',x+'binary'],0,binary)
+    run('compare',fork,'--jobs','2','--inputs','binary','text','binary','-o',x+'streams')
+    for (const [i,name] of ['binary','direct','binary'].entries()) {
+      const child = x+'streams/'+(i+1)
+      compare(child,x+name)
+      const report = json(child+'/report.json')
+      const direct = json(x+name+'/report.json')
+      assert.equal(report.ticks,2)
+      assert.equal(report.rng,direct.rng)
+      assert.ok(report.hostCalls < direct.hostCalls)
+    }
     const transformed = Array.from(token, (ch, i) => c * ch.charCodeAt(0) + i)
     assert.equal(read(x+'new/stdout').toString().split('\n')[2], transformed.join(' ')+' ')
     console.log('Off-menu decision chosen after capture matched the uninterrupted run')
@@ -615,6 +718,7 @@ try {
     physical('pump', 'speed=0.953', /speed 0.953/, 'tank.csv',
       ['run','stop','auto'], 'speed=1.025',
       ['speed=0.899','speed=1.101','speed=01','speed=1e0','speed=1.0001'])
+    customInputs()
     assert.match(fails('resume','pump.fork','run','-o','missing/branch'), /Create missing first/)
     assert.ok(!fs.existsSync(path('missing')))
     linked('resume', 'pump.fork', 'run', '-o', 'again')

@@ -2,12 +2,14 @@
 // Forkfile. Everything a recipient needs apart from Node and a trusted .fork.
 import * as fs from 'node:fs'
 import { availableParallelism } from 'node:os'
+import { isatty } from 'node:tty'
 import { basename, dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
 import { gzipSync, gunzipSync, brotliCompressSync, brotliDecompress, brotliDecompressSync, constants } from 'node:zlib'
 import { pathToFileURL } from 'node:url'
+import { Worker, parentPort, workerData } from 'node:worker_threads'
 
 const MiB = 1024 ** 2
 const PAGE = 65536
@@ -34,6 +36,13 @@ function filename(s) {
     && !s.endsWith('.') && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s),
   `Expected one portable filename, got ${JSON.stringify(s)}`)
   return s
+}
+
+// Accessing process.stdin can switch a pipe to nonblocking mode, causing
+// synchronous reads to fail partway through a large answer.
+function pipedInput(hint) {
+  check(!isatty(0), hint)
+  return fs.readFileSync(0)
 }
 
 // A decision boundary belongs to the program's input protocol. Never infer it
@@ -304,11 +313,12 @@ function frame(src) {
 }
 
 class VirtualFile {
-  constructor(input) {
+  constructor(input, storage) {
     if (input instanceof VirtualFile) input = Buffer.from(input.bytes())
+    if (input instanceof SharedArrayBuffer) input = Buffer.from(new Uint8Array(input))
     if (typeof input === 'string') input = decode(input)
     this.length = input.length
-    this.storage = Buffer.isBuffer(input) ? input : Buffer.alloc(input.length)
+    this.storage = storage ?? (Buffer.isBuffer(input) ? input : Buffer.alloc(input.length))
     this.frames = input.frames?.slice() ?? []
     this.loaded = []
   }
@@ -318,7 +328,7 @@ class VirtualFile {
     const install = raw => {
       check(raw.length === dst.length, 'Incorrect history block length')
       if (mode === 2) unshuffle(raw, dst)
-      else raw.copy(dst)
+      else dst.set(raw)
       this.loaded[i] = true
     }
     if (!mode) return install(bytes)
@@ -653,6 +663,9 @@ const syscalls = {
 }
 const EXIT = Symbol('WASI exit')
 
+// A comparison may already have decoded these fields into read-only buffers.
+const restoreBytes = value => value instanceof SharedArrayBuffer ? Buffer.from(value) : decode(value)
+
 // Asyncify's unwind and rewind execute only generated bookkeeping between
 // _start and the pending import. Borrow the first bytes of linear memory for
 // that interval. Save the original bytes BEFORE unwind, restore them BEFORE
@@ -672,8 +685,7 @@ function runGuest(program, {spec, entries, state, saved}, choice, {relay = false
   const before = world.streams[1].length
   let snapshot, reached, resumed
   if (choice === '--stdin') {
-    check(!process.stdin.isTTY, 'Pipe exact decision bytes into --stdin')
-    world.choice = fs.readFileSync(0)
+    world.choice = pipedInput('Pipe exact decision bytes into --stdin')
     check(world.choice.length <= MiB, 'Decision exceeds 1 MiB')
   } else if (choice !== undefined) world.choice = Buffer.from(spec.choices[choice])
   if (world.choice && spec.input === 'lines') lines(world.choice, relay)
@@ -693,12 +705,12 @@ function runGuest(program, {spec, entries, state, saved}, choice, {relay = false
 
   if (saved) {
     check(choice !== undefined && Number.isSafeInteger(state.offset) && state.offset >= 0 && !world.prefix.length, 'Invalid resume input')
-    const memory = decode(saved.memory)
+    const memory = restoreBytes(saved.memory)
     check(memory.length % PAGE === 0 && memory.length <= MAX_PAGES * PAGE, 'Invalid saved memory')
     e.memory.grow((memory.length - world.mem.length) / PAGE)
     check(keys.length === saved.globals.length, 'Missing global state')
     keys.forEach(({name, wide}, i) => { e[name].value = wide ? BigInt(saved.globals[i]) : Number(saved.globals[i]) })
-    const stack = decode(saved.stack)
+    const stack = restoreBytes(saved.stack)
     const mem = world.mem
     check(stack.length && stack.length + BASE <= mem.length, 'Invalid stack size')
     memory.copy(mem)
@@ -763,10 +775,14 @@ export function execute(program, record, choice, options = {}) {
 async function resume(program, record, choice) {
   const branch = runGuest(program, record, choice)
   const {files, streams} = branch.world
-  // Only now is it known which blocks survived edits, truncation and
-  // unlink. Let Node inflate independent blocks while we restore others.
+  // Only now is it known which blocks survived edits, truncation and unlink.
+  await expand([...files.values(), ...streams.slice(1)])
+  return complete(branch)
+}
+
+async function expand(files) {
   const pending = []
-  for (const file of [...files.values(), ...streams.slice(1)]) {
+  for (const file of files) {
     file.frames.forEach((entry, i) => {
       if (entry?.[0] && !file.loaded[i]) pending.push([file, i])
     })
@@ -783,7 +799,6 @@ async function resume(program, record, choice) {
   if (pending.length >= 2 * width && availableParallelism() > 1) {
     await Promise.all(Array.from({length: width}, drain))
   }
-  return complete(branch)
 }
 
 const MAGIC = Buffer.from('FORKFILE')
@@ -913,22 +928,144 @@ async function result(dir, {world, continued, guestMs, rewindMs, historyMs}, met
   return hashes
 }
 
-async function compare(dir, program, record, source) {
-  // Share only the compiled code. Create a new instance and host per branch.
+// One answer per line, or one complete stdin stream per explicit file.
+// Read and validate the whole list before starting the first simulation.
+function inputs(args, spec) {
+  let jobs = 1
+  if (args[0] === '--jobs') {
+    check(/^[1-4]$/.test(args[1]), 'Use --jobs 1, 2, 3 or 4 before --stdin or --inputs')
+    jobs = Number(args[1])
+    args = args.slice(2)
+  }
+  const choices = []
+  let left = MAX_FILES
+  function add(bytes) {
+    const n = choices.length + 1
+    check(n <= 256 && bytes.length <= left, 'Compare accepts up to 256 inputs totaling 16 MiB')
+    check(bytes.length <= MiB, `Input ${n} exceeds 1 MiB`)
+    if (spec.input === 'lines' || args[0] === '--stdin') {
+      try { lines(bytes) } catch (error) { throw new Error(`Input ${n}. ${error.message}`) }
+    }
+    choices.push(bytes)
+    left -= bytes.length
+  }
+  if (args[0] === '--stdin' && args.length === 1) {
+    const bytes = pipedInput('Pipe one complete line per branch into --stdin')
+    for (let i = 0; i < bytes.length;) {
+      const end = bytes.indexOf(10, i)
+      check(end >= 0, `Input ${choices.length+1} needs a final newline`)
+      add(bytes.subarray(i, end+1))
+      i = end+1
+    }
+    check(choices.length, 'Pipe at least one complete line per branch into --stdin')
+  } else {
+    check(args[0] === '--inputs' && args.length > 1, usage)
+    for (const path of args.slice(1)) add(read(path, MiB))
+  }
+  jobs = Math.min(jobs, choices.length, availableParallelism())
+  if (jobs > 1 && process.permission) {
+    check(process.permission.has('worker'), 'Node disallows workers. Omit --jobs or use --jobs 1')
+  }
+  return {choices, jobs}
+}
+
+// The host can share an immutable starting image. No shared buffer is
+// installed as writable guest memory, a branch file or an output stream.
+async function startingImage(record) {
+  const files = []
+  const share = encoded => {
+    const bytes = decode(encoded)
+    const shared = new SharedArrayBuffer(bytes.length)
+    new Uint8Array(shared).set(bytes)
+    return shared
+  }
+  const image = mapHistory(record, data => {
+    if (typeof data === 'string') return share(data)
+    const bytes = Buffer.from(new SharedArrayBuffer(data.length))
+    files.push(new VirtualFile(data, bytes))
+    return {length: data.length, frames: data.frames.map((_, i) =>
+      [0, bytes.subarray(i*BLOCK, (i+1)*BLOCK)])}
+  })
+  await expand(files)
+  for (const file of files) file.bytes() // raw blocks
+  image.saved = {...record.saved, memory: share(record.saved.memory), stack: share(record.saved.stack)}
+  delete image.code // workers receive the compiled module
+  return image
+}
+
+async function trial({dir, program, record, source, custom}, choice, first = false) {
+  const started = performance.now()
+  const branch = await resume(program, record, choice)
+  if (first) fs.mkdirSync(dir, {mode: 0o700})
+  const input = custom ? {choice: '--stdin', inputIndex: Number(choice)} : {choice}
+  const report = {mode: 'resume', ...input, source, elapsedMs: elapsed(started)}
+  const hashes = await result(join(dir, choice), branch, report, false)
+  const summary = custom ? preview(branch.continued) : branch.continued.toString().trimEnd()
+  const tail = summary.split('\n').slice(-2).join('\n    ')
+  return {choice, hashes, tail}
+}
+
+async function runInputs(work) {
+  const results = []
+  for (const choice of Object.keys(work.record.spec.choices)) {
+    try { results.push(await trial(work, choice)) }
+    catch (error) { results.push({choice, error: error.message}) }
+  }
+  return results
+}
+
+function inWorker(work) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL(import.meta.url), {workerData: {batch: work}})
+    let results
+    worker.once('message', data => { results = data })
+    worker.once('error', reject)
+    worker.once('exit', code => {
+      if (code || !results) reject(new Error(`Comparison worker stopped (exit ${code})`))
+      else resolve(results)
+    })
+  })
+}
+
+async function compare(dir, {compiled, keys}, record, source, batch) {
+  if (batch && batch.choices.length > 1) record = await startingImage(record)
+  const work = {dir, program: {compiled, keys}, record, source}
   const names = Object.keys(record.spec.choices)
-  for (const name of names) filename(name)
-  check(new Set(names.map(s => s.toLowerCase())).size === names.length, 'Choice names collide on some filesystems')
+  if (!batch) {
+    for (const name of names) filename(name)
+    check(new Set(names.map(s => s.toLowerCase())).size === names.length, 'Choice names collide on some filesystems')
+  }
   console.log(visible(record.spec.title + '\n' + record.spec.moment + '\n'))
   console.log(visible(preview(record.state.out)))
   const digests = []
-  for (const choice of names) {
-    const started = performance.now()
-    const branch = await resume(program, record, choice)
-    if (!digests.length) fs.mkdirSync(dir, {mode: 0o700})
-    const report = {mode: 'resume', choice, source, elapsedMs: elapsed(started)}
-    digests.push(await result(join(dir, choice), branch, report, false))
-    const lines = branch.continued.toString().trimEnd().split('\n')
-    console.log(visible('\n' + choice + '  →  ' + lines.slice(-2).join('\n    ')))
+  function show({choice, tail, hashes}) {
+    digests.push(hashes)
+    console.log(visible('\n' + choice + '  →  ' + tail))
+  }
+  if (!batch) {
+    for (const choice of names) show(await trial(work, choice, !digests.length))
+  } else {
+    const {choices, jobs} = batch
+    fs.mkdirSync(dir, {mode: 0o700})
+    const groups = Array.from({length: jobs}, () => ({}))
+    choices.forEach((bytes, i) => { groups[i % jobs][i+1] = bytes })
+    const tasks = groups.map(choices => ({
+      ...work, custom: true, record: {...record, spec: {...record.spec, choices}}
+    }))
+    const runs = tasks.slice(1).map(inWorker)
+    const finished = await Promise.allSettled([runInputs(tasks[0]), ...runs])
+    for (const [i, end] of finished.entries()) {
+      if (end.status === 'rejected') {
+        throw new Error(`Cannot confirm inputs ${Object.keys(groups[i]).join(', ')}. ${end.reason.message}. Check ${dir}`)
+      }
+    }
+    const results = finished.flatMap(end => end.value)
+    for (const item of results.sort((a,b) => a.choice - b.choice)) {
+      if (own(item, 'error')) console.error(visible(`Input ${item.choice} failed. ${item.error}`))
+      else show(item)
+    }
+    check(digests.length === choices.length,
+      `${digests.length} of ${choices.length} inputs completed. Check partial outputs in ${dir}`)
   }
   const files = new Set(digests.flatMap(d => [...d.keys()]))
   const changed = [...files].filter(key => new Set(digests.map(d => d.get(key))).size > 1)
@@ -941,12 +1078,16 @@ const usage = `Forkfile  ·  share a decision inside a running simulation
   node forkfile.mjs relay FILE.fork CHOICE -o NEXT.fork
   node forkfile.mjs resume FILE.fork CHOICE -o NEW_DIRECTORY
   node forkfile.mjs compare FILE.fork -o NEW_DIRECTORY
+  node forkfile.mjs compare FILE.fork [--jobs N] --stdin -o NEW_DIRECTORY
+  node forkfile.mjs compare FILE.fork [--jobs N] --inputs FILE... -o NEW_DIRECTORY
 
 For senders
   node forkfile.mjs capture COMMAND.wasm CASE.json [--reuse BUILD] -o FILE.fork
   node forkfile.mjs run COMMAND.wasm CASE.json CHOICE -o NEW_DIRECTORY
 
 Use --stdin in place of CHOICE to pipe a new decision.
+For compare, pipe one line per branch or give one whole input file per branch.
+Outputs are numbered from 1. Use 1 to 4 jobs (default 1, limited by available CPUs).
 Relay takes one complete line in a case with input "lines". Resume runs to the end.
 Inspect only reads data. Other commands execute trusted WebAssembly.
 Capture needs Binaryen wasm-opt on the first build. All commands work offline.
@@ -962,6 +1103,7 @@ async function main([cmd, ...args]) {
     check(args[index] === '--reuse' && args[index+1], usage)
     build = args.splice(index, 2)[1]
   }
+  const options = cmd === 'compare' && args.length > 3 ? args.splice(1, args.length-3) : null
   const expected = {resume: 4, relay: 4, compare: 3, capture: 4, run: 5}
   check(own(expected, cmd) && args.length === expected[cmd] && args.at(-2) === '-o', usage)
   const dest = args.at(-1)
@@ -976,7 +1118,7 @@ async function main([cmd, ...args]) {
     const bytes = read(path, 181 * MiB)
     const record = readRecord(bytes)
     const program = profile(decode(record.code))
-    if (cmd === 'compare') return compare(dest, program, record, hash(bytes))
+    if (cmd === 'compare') return compare(dest, program, record, hash(bytes), options && inputs(options, record.spec))
     if (cmd === 'relay') {
       const {captured, rewindMs, warmupMs, captureMs, calls} = execute(program, record, args[1], {relay: true, framed: true})
       const t = performance.now()
@@ -1013,7 +1155,10 @@ async function main([cmd, ...args]) {
 // The entry path can be a symlink (including /tmp on macOS).
 if (import.meta.main ?? (process.argv[1] && fs.existsSync(process.argv[1]) &&
     pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url)) {
-  main(process.argv.slice(2)).catch(error => {
+  const run = parentPort && workerData?.batch
+    ? runInputs(workerData.batch).then(results => parentPort.postMessage(results))
+    : main(process.argv.slice(2))
+  run.catch(error => {
     console.error(visible(`Forkfile · ${error.message}`))
     process.exitCode = 1
   })
