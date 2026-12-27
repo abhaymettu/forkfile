@@ -2,7 +2,7 @@
 
 **Send someone a running simulation at the next decision. They can try their own answers offline, without replaying the warmup.**
 
-[Quickstart](#quickstart) · [Bring your own model](GUIDE.md#capture-an-existing-program) · [How it works](FORMAT.md) · [Measurements](docs/timing.md)
+[Quickstart](#quickstart) · [Guide](GUIDE.md) · [Format](FORMAT.md) · [Timings](docs/timing.md)
 
 <p>
   <picture>
