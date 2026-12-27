@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { randomBytes } from 'node:crypto'
+import { gzipSync, gunzipSync } from 'node:zlib'
+import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { unpack } from '../forkfile.mjs'
+import { pack, unpack } from '../forkfile.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const temp = fs.mkdtempSync(join(tmpdir(), 'forkfile-'))
@@ -282,7 +283,7 @@ function relayExample() {
 function historyLimit(build) {
   build(join(root, 'tests/history.c'), 'history.wasm')
   write('history.json', JSON.stringify({title:'History', moment:'Append?',
-    input:'lines', choices:{exact:'=\n', file:'F\n', out:'O\n', err:'E\n'}}))
+    input:'lines', choices:{exact:'=\n', trim:'T\n', file:'F\n', out:'O\n', err:'E\n'}}))
   run('capture', 'history.wasm', 'history.json', '-o', 'limit.fork')
   const original = read('limit.fork')
   const {state, entries} = unpack(original)
@@ -293,6 +294,16 @@ function historyLimit(build) {
   assert.deepEqual(state.fds.filter(([,d]) => d.name === 'history').map(([,d]) => d.pos), [8,log.length])
   run('relay','limit.fork','exact','-o','filled.fork')
   const filled = read('filled.fork')
+  assert.equal(original[8], 1)
+  assert.equal(filled[8], 2)
+  run('relay','filled.fork','trim','-o','trimmed.fork')
+  assert.equal(read('trimmed.fork')[8], 1)
+  run('resume','trimmed.fork','exact','-o','regrown')
+  piped('=\nT\n=\n','run','history.wasm','history.json','--stdin','-o','regrown-full')
+  compare('regrown','regrown-full')
+  const small = read('regrown/files/history')
+  assert.equal(small.length, 12)
+  assert.deepEqual(small.subarray(8), Buffer.from('XY\0='))
   assert.equal(Buffer.byteLength(unpack(filled).entries[0][1], 'base64'), 16*1024*1024 - 4*513)
   for (const extra of ['file','out','err']) {
     assert.match(fails('resume','filled.fork',extra,'-o','over'), /16777216 B in use, 1 B requested, 0 B left/)
@@ -307,6 +318,90 @@ function historyLimit(build) {
   assert.deepEqual(original, read('limit.fork'))
   assert.deepEqual(filled, read('filled.fork'))
   console.log('Truncate, zero fill, independent cursors, vectored writes, exact limit and one extra byte passed')
+}
+
+function revisions(build) {
+  build(join(root, 'tests/revise.c'), 'revise.wasm')
+  const input = {title:'Revisions', moment:'Correction?', input:'lines', seed:77, choices:{north:'N\n',south:'S\n'}}
+  write('revise.json', JSON.stringify(input))
+  run('capture','revise.wasm','revise.json','-o','rev-0')
+  const size = 262144
+  const original = read('rev-0')
+  assert.equal(original[8], 2)
+  const first = unpack(original)
+  const {code, ...snapshot} = first
+  assert.deepEqual(unpack(pack({bytes: Buffer.from(code,'base64')}, snapshot)), first)
+  const old = Buffer.from(first.entries[0][1], 'base64')
+
+  // A large, all-inline package from a v1 writer must still advance.
+  const inline = gzipSync(JSON.stringify(first))
+  const v1 = Buffer.concat([Buffer.from('FORKFILE\x01'), createHash('sha256').update(inline).digest(), inline])
+  write('rev-v1', v1)
+  run('relay','rev-v1','north','-o','upgraded')
+  assert.equal(read('upgraded')[8], 2)
+
+  // Multiple large files, small inline siblings and incomplete words.
+  const words = old.subarray(2*size,3*size)
+  const entries = [1,2,3].map(i => ['series'+i, Buffer.concat([words,words.subarray(0,4096+i)]).toString('base64')])
+  entries.splice(1, 0, ['tiny','YQ=='])
+  const mixed = pack({bytes: Buffer.from(code,'base64')}, {...snapshot,entries})
+  assert.deepEqual(unpack(mixed).entries, entries)
+
+  // A damaged frame is covered by the outer digest even if the solver
+  // would only append and never read the affected bytes.
+  const damaged = Buffer.from(original)
+  damaged[damaged.length-1] ^= 1
+  write('broken-rev', damaged)
+  assert.match(fails('relay','broken-rev','north','-o','no-copy'), /Damaged/)
+  assert.ok(!fs.existsSync(path('no-copy')))
+
+  // Also check layout bounds independently of a valid transfer checksum.
+  const end = 45 + original.readUInt32LE(41)
+  function layout(change) {
+    const record = JSON.parse(gunzipSync(original.subarray(45, end)))
+    change(record.entries[0][1])
+    const meta = gzipSync(JSON.stringify(record))
+    const bytes = Buffer.concat([original.subarray(0,45), meta, original.subarray(end)])
+    bytes.writeUInt32LE(meta.length,41)
+    createHash('sha256').update(bytes.subarray(41)).digest().copy(bytes,9)
+    return bytes
+  }
+  assert.throws(() => unpack(layout(file => file.blocks.pop())), /block list/)
+  assert.throws(() => unpack(layout(file => file.blocks[0][0] = 3)), /history block/)
+  assert.throws(() => unpack(layout(file => file.blocks[0][1] = 0)), /history block/)
+  assert.throws(() => unpack(layout(file => file.length = 17*1024*1024)), /block list/)
+
+  let prefix = ''
+  for (const [i, choice] of ['north','south','north'].entries()) {
+    const next = 'rev-'+(i+1)
+    run('relay','rev-'+i,choice,'-o',next)
+    prefix += input.choices[choice]
+    const {state, entries} = unpack(read(next))
+    const data = Buffer.from(entries[0][1], 'base64')
+    const cut = (17-i)*size + (i === 1 ? 0 : 31+i)
+    const end = (20+i)*size+i
+    assert.equal(data.length, end+13)
+    assert.deepEqual(data.subarray(5*size,14*size), old.subarray(5*size,14*size))
+    assert.ok(data.subarray(cut,end).every(x => !x))
+    assert.deepEqual(data.subarray(end, end+11), data.subarray((i+1)*size-3,(i+1)*size+8))
+    assert.equal(data.subarray(end+11).toString(), input.choices[choice])
+    assert.deepEqual(state.fds.filter(([,d]) => d.name === 'journal').map(([,d]) => d.pos),
+      [end+11, cut+4096, end+13])
+    assert.equal(Buffer.from(state.out,'base64').subarray(size).toString(), '?'+prefix)
+    assert.equal(Buffer.from(state.err,'base64').length, size+11*(i+1))
+  }
+  assert.deepEqual(unpack(read('upgraded')), unpack(read('rev-1')))
+  const last = read('rev-3')
+  run('compare','rev-3','-o','revisions')
+  for (const [name, line] of Object.entries(input.choices)) {
+    piped(prefix+line,'run','revise.wasm','revise.json','--stdin','-o',name+'-direct')
+    compare('revisions/'+name,name+'-direct')
+    assert.equal(json('revisions/'+name+'/report.json').rng, json(name+'-direct/report.json').rng)
+  }
+  assert.notDeepEqual(read('revisions/north/files/journal'), read('revisions/south/files/journal'))
+  assert.deepEqual(original, read('rev-0'))
+  assert.deepEqual(last, read('rev-3'))
+  console.log('History framing, cross-block edits, truncate and regrow, append, large streams and branches passed')
 }
 
 function stripHistory() {
@@ -347,6 +442,7 @@ function fixture() {
   const cc = process.env.WASI_CC || 'wasm32-wasi-clang'
   const build = (src, dest) => command(cc, ['-O2', '-Wl,--strip-all', '-Wl,--max-memory=134217728', src, '-o', dest])
   historyLimit(build)
+  revisions(build)
   relayFixture(build)
   build(join(root, 'tests/state.c'), 'state.wasm')
   write('stock', 'abcdef')

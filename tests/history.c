@@ -28,6 +28,10 @@ int main(void) {
     // Suspend again with exactly 16 MiB in use. The next branch must charge
     // the restored files and streams and must still allow in-place writes.
     if (read(0, answer, 2) != 2 || write(a, "Y", 1) != 1) return 11;
+    if (answer[0] == 'T') {
+        if (ftruncate(a, 10) || read(0, answer, 2) != 2) return 15;
+        if (lseek(a, 11, SEEK_SET) != 11 || write(a, answer, 1) != 1) return 16;
+    }
     if (answer[0] == 'F' && write(b, "x", 1) != 1) return 12;
     if (answer[0] == 'O' && write(1, "x", 1) != 1) return 13;
     if (answer[0] == 'E' && write(2, "x", 1) != 1) return 14;

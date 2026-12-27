@@ -1,4 +1,4 @@
-# Forkfile v1
+# Forkfile format and runtime
 
 The portability boundary is a Wasm program and a small, deterministic implementation of the host calls it may use. A file belongs to the exact transformed module inside it. Never substitute a recompiled module, even from the same source. Compiler layout, type indices, globals and control flow can all change.
 
@@ -8,7 +8,7 @@ The portability boundary is a Wasm program and a small, deterministic implementa
 
 On a hit, the sender checks all three hashes, validates the module and its required exports and derives the mutable global list again. The build has no case, guest instance, file history or checkpoint state. Each capture creates a fresh host and instance. On a miss, the sender stages the build after successful capture and packing, then publishes it with a same-filesystem hard link. Concurrent first captures can do duplicate work. They can share a result only if the bytes match. An interrupted write may leave a private `.forkfile-*` staging directory. Future calls ignore it. The build and checkpoint are separate files, so a completed build can survive a subsequent checkpoint write failure.
 
-The reader never uses this build. Each v1 checkpoint contains the full transformed program as before. Treat builds as trusted executable code. The checks detect accidental changes and do not authenticate the creator.
+The reader never uses this build. Each checkpoint contains the full transformed program. Treat builds as trusted executable code. The checks detect accidental changes and do not authenticate the creator.
 
 ## Where execution stops
 
@@ -56,16 +56,35 @@ The host grows backing buffers geometrically so repeated appends do not copy the
 
 ## Envelope
 
+The current reader opens v1 and v2. A v1-only reader cannot open v2. Use the accompanying reader for a new handoff. A sender or relay writes v2 if **any individual file, stdout or stderr is at least 256 KiB**. Smaller items stay inline. When every item is smaller, the writer uses v1 again. File sizes here refer to logical bytes, before compression.
+
 | Offset | Bytes | Contents |
 | ---: | ---: | --- |
 | 0 | 8 | ASCII `FORKFILE` |
-| 8 | 1 | Version 1 |
-| 9 | 32 | SHA-256 of the compressed payload |
-| 41 | remainder | gzip of a UTF-8 JSON object |
+| 8 | 1 | Version 1 or 2 |
+| 9 | 32 | SHA-256 of every byte from offset 41 to the end |
+| 41 in v1 | remainder | gzip of a UTF-8 JSON object |
+| 41 in v2 | 4 | Unsigned little-endian byte count M of the compressed metadata |
+| 45 in v2 | M | gzip of a UTF-8 JSON object |
+| 45 + M in v2 | remainder | The complete sequence of stored history blocks |
 
-Binary fields use base64. `code` is the instrumented module. `spec` contains the case metadata with an empty prefix. `entries` pairs virtual names with bytes. `state` holds open descriptors, stream bytes, consumed input count, random state and tick count. `saved` holds memory, stack, read arguments and mutable globals as decimal strings in module order. No native machine code or sender-side file handles are needed.
+`code` is the instrumented module. `spec` contains the case metadata with an empty prefix. `entries` pairs virtual names with contents. `state` holds open descriptors, stream bytes, consumed input count, random state and tick count. `saved` holds memory, stack, read arguments and mutable globals as decimal strings in module order. All inline binary fields use base64. No native machine code or sender-side file handles are needed.
 
-The digest checks an individual transfer. Two senders can encode the same saved state using different gzip headers or compression implementations. For captures made on separate platforms, compare the decompressed payloads and verify each branch against its uninterrupted control.
+### History blocks in v2
+
+A large item's contents become an object with `length` in logical bytes and a `blocks` array. Each pair `[mode, storedBytes]` consumes the next `storedBytes` bytes of the binary tail. Visit `entries` in array order, then `state.out`, then `state.err`. Skip inline items. Every block expands to 262,144 bytes except the last of each item, which fills its exact remaining length. No padding, filenames, external references or gaps occur in the tail.
+
+| Mode | Stored representation |
+| ---: | --- |
+| 0 | Original bytes |
+| 1 | Brotli of original bytes |
+| 2 | Brotli of bytes grouped by position in consecutive four-byte words |
+
+For mode 2, let N be the number of complete words in the block. The first N bytes are the first byte of each word in order, the next N are the second bytes, and so on. Copy the last zero to three leftover bytes unchanged. This lossless permutation makes repeated high bytes in numeric data easier to compress. It never interprets a float or assumes a byte order. The writer tries both Brotli encodings at quality 1 and keeps the shortest of those and the original. Readers use the exact expected block size as the decompression bound.
+
+Every open checks the whole transfer digest, the directory of block lengths and the end of the payload. Decoding of a compressed block and its expanded length check happen on first use. `inspect` reads the prompt tail without expanding the entire log. The JavaScript `unpack(bytes)` helper eagerly expands all blocks and returns the same base64 fields for both versions. Hashes detect transfer errors, and do not authenticate the sender. Different compressors can produce different bytes for the same state. Compare fully decoded records and all branch outputs across platforms.
+
+A branch has its own writable storage and block index. A read expands the touched blocks once. Writes discard their compressed versions, even if another descriptor previously read them. A length change inside a block invalidates that block too. Shrinking drops every block beyond the new end. Regrowth sees zero bytes. A relay compresses changed and new blocks, copies every untouched block into the new file and hashes and writes the complete package. Earlier checkpoints can be discarded. A completed branch expands every remaining block for full export. No extra history file or persistent cache is involved. The transfer and hashing work still grow with the stored size.
 
 ## Limits and checks
 
@@ -78,4 +97,4 @@ The digest checks an individual transfer. Two senders can encode the same saved 
 
 ## Timing
 
-Relay reports rewind, execution to the next question and state extraction. Its displayed capture time excludes packing, compression and writing. Capture reports preparation (input loading and transformation), guest warmup, pause through state extraction, and compression plus writing. These intervals omit some setup and display work. In a branch, `guestMs` covers guest execution including synchronous host calls, with rewind counted separately in `rewindMs`. A single-branch `elapsedMs` runs from input loading through execution, before writing the branch. Under `compare` it starts after shared decoding and compilation. To include Node startup, file writes, final compilation work and process shutdown, use an external timer or [the paired measurement](tests/measure.mjs). For peak resident memory, run each command under `/usr/bin/time -v` on Linux or `/usr/bin/time -l` on macOS.
+Relay reports rewind, execution to the next question, state extraction, then packing and writing. Opening and validating the incoming file takes additional time. Capture reports preparation (input loading and transformation), guest warmup, pause through state extraction, and compression plus writing. These intervals omit some setup and display work. In a branch, `guestMs` covers guest execution including synchronous host calls, with rewind counted separately in `rewindMs`. `historyMs` measures materializing remaining output bytes after the guest finishes. A single-branch `elapsedMs` runs from input loading through that materialization, before writing the branch. Under `compare` it starts after shared decoding and compilation. To include Node startup, file writes, final compilation work and process shutdown, use an external timer or [the paired measurement](tests/measure.mjs). For peak resident memory, run each command under `/usr/bin/time -v` on Linux or `/usr/bin/time -l` on macOS.

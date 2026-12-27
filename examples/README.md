@@ -130,6 +130,8 @@ cmp native-heat/stderr final-heat/stderr
 
 **What is saved.** The explicit one-second update for each cell adds one eighth of the second spatial difference, one 2,048th of the difference from the local bath temperature, duty divided by 10,240 and an independent zero-mean kick. The strip has insulated ends. Bath temperature rises from 8 °C by 1/64 °C per cell. These coefficients describe an illustrative system. The driver writes four successive profiles at a time to a single open file. The headerless little-endian float32 log holds the temperatures at seconds 1 through 16,380 in time order, 256 values per profile. It is a measurement record. Continuing execution requires the running state in the checkpoint.
 
+**Where the time goes.** The first checkpoint contains 31 full 256 KiB blocks and one short block of temperatures. The first relay keeps the 31 full blocks, finishes the short one and adds more readings. It reads and verifies the entire incoming file and writes all blocks into the next one. Every recipient needs the current reader for this v2 example. Finishing includes decoding the old data for export. Time each whole command when comparing against a fresh capture or a rerun.
+
 **What fits.** The final file uses 16,773,120 bytes. This leaves 4,096 bytes for stdout, stderr and other files under the 16 MiB limit. The example fits with its prompts and summaries. As a deliberate failure test, add `"args": ["extra"]` to a copy of the case. This adds four seconds of warmup. The log alone would fill the entire allowance. The final write fails because the prompts have already used part of it. The previous checkpoint remains usable. A failed branch cannot provide a complete trajectory.
 
 ## Notices for linked code
