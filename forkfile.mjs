@@ -34,7 +34,22 @@ function filename(s) {
   return s
 }
 
+// A decision boundary belongs to the program's input protocol. Never infer it
+// from the number of bytes libc requested or from an EOF probe.
+function lines(bytes, single = false) {
+  const error = single ? 'Supply exactly one nonempty answer ending in a newline'
+    : 'Supply nonempty lines, each ending in a newline'
+  check(bytes.length && bytes.at(-1) === 10 && !bytes.includes(0), error)
+  for (let start = 0; start < bytes.length;) {
+    const end = bytes.indexOf(10, start)
+    const content = bytes.subarray(start, end > start && bytes[end-1] === 13 ? end-1 : end)
+    check(content.length && !content.includes(13) && (!single || end === bytes.length-1), error)
+    start = end + 1
+  }
+}
+
 function validateCase(c) {
+  check(c.input === undefined || c.input === 'lines', 'Only input "lines" or the default byte stream is supported')
   for (const field of ['title', 'moment']) {
     check(typeof c[field] === 'string' && c[field].trim(), `Give the case a ${field}`)
   }
@@ -43,9 +58,11 @@ function validateCase(c) {
   for (const [name, value] of Object.entries(c.choices)) {
     check(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,55}$/.test(name) && typeof value === 'string',
       'Use short choice names with text input values')
+    if (c.input === 'lines') lines(Buffer.from(value), true)
   }
   check(Array.isArray(c.args) && c.args.every(s => typeof s === 'string' && !s.includes('\0')), 'Invalid args')
   check(typeof c.prefix === 'string', 'Expected prefix text')
+  if (c.input === 'lines' && c.prefix) lines(Buffer.from(c.prefix))
   check(Number.isInteger(c.seed) && c.seed >= 1 && c.seed <= 0xffffffff, 'Use a nonzero uint32 seed')
   check(!c.notices || typeof c.notices === 'string', 'Expected text in notices')
   check(Buffer.byteLength(JSON.stringify(c)) <= MiB, 'Case metadata exceeds 1 MiB')
@@ -56,7 +73,7 @@ export function loadCase(path) {
   const {files = {}, ...input} = JSON.parse(read(path, MiB))
   const spec = validateCase({args: [], seed: 1, prefix: '', ...input})
   for (const name of Object.keys(spec)) {
-    check(['args','seed','prefix','title','moment','choices','notices'].includes(name), `Unknown case key ${name}`)
+    check(['args','seed','prefix','title','moment','choices','notices','input'].includes(name), `Unknown case key ${name}`)
   }
   // The sender selects explicit sibling files. No glob, symlink, absolute path or parent.
   check(files && typeof files === 'object' && !Array.isArray(files), 'files must be a name mapping')
@@ -256,6 +273,8 @@ class World {
     this.choice = null
     this.offset = state?.offset ?? 0
     this.inputBase = state?.offset ?? this.prefix.length
+    this.lineEnd = this.offset
+    this.lines = state?.lines ?? 0
     this.rng = state?.rng ?? spec.seed
     this.ticks = state?.ticks ?? 0
     this.calls = 0
@@ -281,6 +300,7 @@ class World {
     return {
       entries: [...this.files].map(([name, bytes]) => [name, encode(bytes)]),
       state: {fds: [...this.fds], rng: this.rng, ticks: this.ticks, offset: this.offset,
+        ...(this.spec.input === 'lines' ? {lines: this.lines} : {}),
         out: encode(this.streams[1]), err: encode(this.streams[2])}
     }
   }
@@ -467,13 +487,22 @@ const syscalls = {
     if (!d?.read) return BADF
     const vectors = this.vectors(p, count)
     const prefix = this.offset < this.prefix.length
-    if (fd === 0 && !prefix && !this.choice && vectors.some(v => v.length)) {
-      this.pause([fd, p, count, result])
-      return 0
-    }
     // Never coalesce prefix and choice, including on the uninterrupted path.
-    const data = fd ? this.files.get(d.name) : prefix ? this.prefix : this.choice ?? Buffer.alloc(0)
+    let data = fd ? this.files.get(d.name) : prefix ? this.prefix : this.choice ?? Buffer.alloc(0)
     let pos = fd ? d.pos : prefix ? this.offset : this.offset - this.inputBase
+    if (!fd && vectors.some(v => v.length)) {
+      if (pos === data.length && this.capturing) {
+        this.pause([fd, p, count, result])
+        return 0
+      }
+      if (this.spec.input === 'lines') {
+        check(pos < data.length, 'Another answer is needed. Use relay to save there or pipe the remaining lines via --stdin')
+        // Limit read-ahead even in a full run. A long answer may take many
+        // reads. Keep its end in absolute stream coordinates until consumed.
+        if (this.lineEnd === this.offset) this.lineEnd += data.indexOf(10, pos) + 1 - pos
+        data = data.subarray(0, pos + this.lineEnd - this.offset)
+      }
+    }
     let total = 0
     for (const dst of vectors) {
       const n = Math.min(dst.length, Math.max(0, data.length - pos))
@@ -483,7 +512,10 @@ const syscalls = {
       if (n < dst.length) break
     }
     if (fd) d.pos = pos
-    else this.offset += total
+    else {
+      this.offset += total
+      if (total && this.offset === this.lineEnd) this.lines++
+    }
     this.mem.writeUInt32LE(total, result)
     return 0
   },
@@ -515,11 +547,14 @@ const EXIT = Symbol('WASI exit')
 const HEADER = 8
 const BASE = HEADER + 8
 
-export function execute(program, {spec, entries, state, saved}, choice) {
+export function execute(program, {spec, entries, state, saved}, choice, {relay = false} = {}) {
   const {compiled, keys} = program
+  if (relay) check(saved && choice !== undefined && spec.input === 'lines',
+    'Relay needs a checkpoint captured with input "lines". Use resume for a one-shot case')
   check(choice === undefined || choice === '--stdin' || own(spec.choices, choice),
     `Select a choice from ${Object.keys(spec.choices).join(', ')}`)
   const world = new World(spec, entries, state)
+  world.capturing = choice === undefined || relay
   const e = world.e = new WebAssembly.Instance(compiled, world.imports).exports
   const before = world.streams[1].length
   let snapshot, reached, resumed
@@ -528,6 +563,7 @@ export function execute(program, {spec, entries, state, saved}, choice) {
     world.choice = fs.readFileSync(0)
     check(world.choice.length <= MiB, 'Decision exceeds 1 MiB')
   } else if (choice !== undefined) world.choice = Buffer.from(spec.choices[choice])
+  if (world.choice && spec.input === 'lines') lines(world.choice, relay)
   world.pause = readArgs => {
     reached = performance.now()
     const mem = world.mem
@@ -579,7 +615,8 @@ export function execute(program, {spec, entries, state, saved}, choice) {
   const ended = performance.now()
   check(!world.rewinding, 'Guest never returned to the pending read')
   check(!world.status, `Guest exited ${world.status}. ${world.streams[2].toString().slice(-500)}`)
-  if (choice === undefined) {
+  if (world.capturing) {
+    if (relay) check(snapshot, 'The program finished without another question. Use resume for the last answer')
     check(snapshot && e.asyncify_get_state() === 1, 'Command ended without a pending stdin read. No capture made')
     e.asyncify_stop_unwind()
     const end = world.mem.readUInt32LE(HEADER)
@@ -590,8 +627,11 @@ export function execute(program, {spec, entries, state, saved}, choice) {
     const captured = {spec: {...spec, prefix: ''}, ...world.save(), saved: {
       ...snapshot, memory: encode(snapshot.memory), stack: encode(stack)
     }}
-    return {captured, warmupMs: reached - started, captureMs: elapsed(reached), calls: world.calls}
+    return {captured, warmupMs: reached - (resumed ?? started), rewindMs: resumed && resumed - started,
+      captureMs: elapsed(reached), calls: world.calls}
   }
+  if (spec.input === 'lines') check(world.offset === world.inputBase + world.choice.length,
+    'The program finished with unused input. Supply only the remaining answers')
   return {world, continued: world.streams[1].subarray(before), guestMs: ended - (resumed ?? started),
     rewindMs: resumed && resumed - started}
 }
@@ -623,6 +663,7 @@ function inspect(record) {
     decode(state.out).toString().slice(-1200).trimEnd(),
     '', 'Choices', ...Object.entries(spec.choices).map(([name, s]) => `  ${name}  →  ${JSON.stringify(s)}`),
     '', 'Saved at an unfinished stdin read',
+    ...(spec.input === 'lines' ? [`Decision ${state.lines+1}  ·  relay one line to save the next question, resume to finish`] : []),
     `  ${length(record.code)} B WASI code, ${length(saved.memory)} B memory, ${length(saved.stack)} B call stack, ${saved.globals.length} mutable globals`,
     `  ${state.offset} B consumed on stdin, clock tick ${state.ticks}, deterministic random state`,
     ...entries.map(([name, data]) => {
@@ -659,11 +700,11 @@ function compare(dir, program, record, source) {
   check(new Set(names.map(s => s.toLowerCase())).size === names.length, 'Choice names collide on some filesystems')
   console.log(visible(record.spec.title + '\n' + record.spec.moment + '\n'))
   console.log(visible(decode(record.state.out).toString().slice(-1200).trimEnd()))
-  fs.mkdirSync(dir, {mode: 0o700})
   const digests = []
   for (const choice of names) {
     const started = performance.now()
     const branch = execute(program, record, choice)
+    if (!digests.length) fs.mkdirSync(dir, {mode: 0o700})
     const report = {mode: 'resume', choice, source, elapsedMs: elapsed(started)}
     result(join(dir, choice), branch, report, false)
     const lines = branch.continued.toString().trimEnd().split('\n')
@@ -678,6 +719,7 @@ function compare(dir, program, record, source) {
 const usage = `Forkfile  ·  share a decision inside a running simulation
 
   node forkfile.mjs inspect FILE.fork
+  node forkfile.mjs relay FILE.fork CHOICE -o NEXT.fork
   node forkfile.mjs resume FILE.fork CHOICE -o NEW_DIRECTORY
   node forkfile.mjs compare FILE.fork -o NEW_DIRECTORY
 
@@ -685,7 +727,9 @@ For senders
   node forkfile.mjs capture COMMAND.wasm CASE.json [--reuse BUILD] -o FILE.fork
   node forkfile.mjs run COMMAND.wasm CASE.json CHOICE -o NEW_DIRECTORY
 
-Use --stdin in place of CHOICE to pipe a new decision.\nInspect only reads data. Other commands execute trusted WebAssembly.
+Use --stdin in place of CHOICE to pipe a new decision.
+Relay takes one complete line in a case with input "lines". Resume runs to the end.
+Inspect only reads data. Other commands execute trusted WebAssembly.
 Capture needs Binaryen wasm-opt on the first build. All commands work offline.
 --reuse creates or checks a private build file. Each capture starts a new simulation.`
 
@@ -699,7 +743,7 @@ function main([cmd, ...args]) {
     check(args[index] === '--reuse' && args[index+1], usage)
     build = args.splice(index, 2)[1]
   }
-  const expected = {resume: 4, compare: 3, capture: 4, run: 5}
+  const expected = {resume: 4, relay: 4, compare: 3, capture: 4, run: 5}
   check(own(expected, cmd) && args.length === expected[cmd] && args.at(-2) === '-o', usage)
   const dest = args.at(-1)
   const parent = dirname(dest)
@@ -709,11 +753,19 @@ function main([cmd, ...args]) {
   }
   check(!fs.existsSync(dest), `Already exists. Choose a new output path instead of ${dest}`)
   const start = performance.now()
-  if (cmd === 'resume' || cmd === 'compare') {
+  if (cmd === 'resume' || cmd === 'relay' || cmd === 'compare') {
     const bytes = read(path, 181 * MiB)
     const record = unpack(bytes)
     const program = profile(decode(record.code))
     if (cmd === 'compare') return compare(dest, program, record, hash(bytes))
+    if (cmd === 'relay') {
+      const {captured, rewindMs, warmupMs, captureMs, calls} = execute(program, record, args[1], {relay: true})
+      const next = pack(program, captured)
+      writeNew(dest, next)
+      inspect(unpack(next))
+      console.log(visible(`Saved ${dest}  ·  ${next.length} B\nRewind ${rewindMs.toFixed(3)} ms   Advance ${warmupMs.toFixed(3)} ms   Capture ${captureMs} ms   Host calls ${calls}`))
+      return
+    }
     const branch = execute(program, record, args[1])
     return result(dest, branch, {mode: cmd, choice: args[1], source: hash(bytes), elapsedMs: elapsed(start)})
   }

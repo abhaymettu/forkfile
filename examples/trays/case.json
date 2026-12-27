@@ -1,0 +1,9 @@
+{
+  "title": "Three trays | Physics at a sliding gate",
+  "moment": "Try to fill three passing trays with four marbles each. The gate can only open further. Answer with slide=0 through slide=14, up to three decimals.",
+  "input": "lines",
+  "choices": {"hold": "slide=0\n", "half": "slide=7\n", "full": "slide=14\n"},
+  "seed": 1701,
+  "files": {"load.csv": "load.csv"},
+  "notices": "Physics by Victor Fisac, Physac v1.1 (zlib/libpng). Illustrative model."
+}

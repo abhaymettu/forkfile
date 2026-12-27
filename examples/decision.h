@@ -1,4 +1,4 @@
-// Each example expects a single answer, with optional LF or CRLF, then EOF.
+// The one-shot drivers expect a single answer, with optional LF or CRLF, then EOF.
 // Read the whole input so a bad value never degrades into a valid preset.
 #include <stdio.h>
 #include <string.h>

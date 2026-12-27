@@ -25,11 +25,21 @@ The first host call must be the recorded `fd_read`. Check its four arguments, th
 
 C's stack in linear memory and the Wasm engine's active frames are different. Saving only the heap and linear memory loses the latter. Keeping a JavaScript promise alive can continue a single local execution but provides no portable copy of those frames.
 
+## Another unanswered read
+
+A case opts in with `spec.input = "lines"`. The reader must support this field. A missing field selects the original byte stream with EOF after the answer. Existing one-shot files keep that behavior and cannot be relayed. An old reader may treat a new file as a byte stream, so use the matching reader.
+
+A line ends in LF or CRLF and has at least one content byte. NUL and interior CR are rejected. The host limits each positive-capacity stdin read to the end of the current line, including in an uninterrupted `run`. A single read can span multiple I/O vectors. Short reads may split a long line. Only the guest interprets and validates the contents. In particular the host cannot detect a parser silently discarding bytes it already buffered.
+
+`relay` answers the suspended read, supplies the rest of that one line on demand and starts a **new unwind** at the next positive-capacity stdin read. A guest that finishes or exits with an error produces no new checkpoint. With `run` or `resume`, missing or unused lines are errors. A program may decide how many questions to ask. The runtime cannot infer that a read is an EOF probe, a retry or an unrelated prompt. Use this contract only for programs where that read represents an unanswered decision.
+
+Each file has one suspended point. `state.offset` counts all stdin bytes delivered since the original start, including any prefix. `state.lines` counts complete lines delivered in line mode. The next line starts at that offset with no queued answers. A handoff stores the full current memory, frames, globals, pending read, virtual files, file cursors, streams, clock and RNG with the same module. No parent reference, input transcript or delta is needed to continue. A file may still reveal past decisions via those bytes. Keeping several generations duplicates code and history. The 16 MiB limit on files and streams applies to their cumulative contents at each moment.
+
 ## Host contract
 
 | Resource | What a branch sees |
 | --- | --- |
-| stdin | Optional prefix, independent decision bytes, EOF. A read never combines prefix and decision. |
+| stdin | Default byte stream with EOF, or complete lines on request. A read never combines prefix and decision. |
 | stdout and stderr | Saved bytes followed by new bytes. The CLI prints a filtered text preview. Output files keep exact bytes. |
 | Arguments and environment | `simulation` followed by explicit arguments, empty environment. |
 | Files | One virtual preopen named `.` at fd 3. Explicit inputs, new files, lengths, open flags and offsets are private to each branch. Descriptors for the same name share file contents within that branch. |
@@ -62,4 +72,4 @@ The digest checks an individual transfer. Two senders can encode the same saved 
 
 ## Timing
 
-Capture reports preparation (input loading and transformation), guest warmup, pause through state extraction, and compression plus writing. These intervals omit some setup and display work. In a branch, `guestMs` covers guest execution including synchronous host calls, with rewind counted separately in `rewindMs`. A single-branch `elapsedMs` runs from input loading through execution, before writing the branch. Under `compare` it starts after shared decoding and compilation. To include Node startup, file writes, final compilation work and process shutdown, use an external timer or [the paired measurement](tests/measure.mjs). For peak resident memory, run each command under `/usr/bin/time -v` on Linux or `/usr/bin/time -l` on macOS.
+Relay reports rewind, execution to the next question and state extraction. Its displayed capture time excludes packing, compression and writing. Capture reports preparation (input loading and transformation), guest warmup, pause through state extraction, and compression plus writing. These intervals omit some setup and display work. In a branch, `guestMs` covers guest execution including synchronous host calls, with rewind counted separately in `rewindMs`. A single-branch `elapsedMs` runs from input loading through execution, before writing the branch. Under `compare` it starts after shared decoding and compilation. To include Node startup, file writes, final compilation work and process shutdown, use an external timer or [the paired measurement](tests/measure.mjs). For peak resident memory, run each command under `/usr/bin/time -v` on Linux or `/usr/bin/time -l` on macOS.

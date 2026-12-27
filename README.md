@@ -54,6 +54,32 @@ A slide of **22.5 units** delivers **4 marbles**. Try any slide between 0 and 42
 
 Both examples are teaching models. [Build instructions, sources, changes and license notices](examples/README.md) accompany the snapshots.
 
+## Pass on the next question
+
+Twelve marbles have settled above a sliding gate. Three trays will pass underneath, one at a time. Can you put four marbles in each? The gate only slides further open. Each recipient chooses how far, from 0 to 14 units with up to three decimal places.
+
+```sh
+node forkfile.mjs inspect examples/trays.fork
+printf 'slide=11.25\n' | node forkfile.mjs relay examples/trays.fork --stdin -o second.fork
+```
+
+The first tray collects two marbles. Forkfile stops at step 1,860 with the other ten still in play. Give a colleague **only `second.fork`** if they already have this reader and Node. They can choose their own increment or try a preset.
+
+```sh
+node forkfile.mjs inspect second.fork
+printf 'slide=6.125\n' | node forkfile.mjs relay second.fork --stdin -o third.fork
+node forkfile.mjs relay second.fork half -o alternate.fork
+```
+
+The next colleague can take either file and finish independently. On `third.fork`, the second tray collected three marbles. Adding 0, 7 or 14 units delivers **0, 1 or 4** to the third tray. Each directory has a complete trajectory from step 20 through step 2,980.
+
+```sh
+node forkfile.mjs compare third.fork -o last
+printf 'slide=8.5\n' | node forkfile.mjs resume third.fork --stdin -o custom
+```
+
+Use `relay` for **one** answer followed by another question. Use `resume` to finish, or `compare` when every named answer finishes. For a series of remaining decisions, pipe all the lines to `resume FILE.fork --stdin -o NEW_DIRECTORY`. Each handoff contains the complete running state, including earlier history. It works offline without any previous file. Keep an earlier file to change an earlier answer.
+
 ## Capture an existing program
 
 Start with a trusted, single-threaded **wasm32-wasi Preview 1 command** that exports `_start` and `memory`. The sender needs Binaryen's `wasm-opt` on PATH to prepare the command. We used Binaryen 108. If your program already asks for input at the decision, you may need no code changes. For a simulation library, write a small driver that advances the model and asks the question. A typical decision looks like this.
@@ -84,7 +110,7 @@ Put a case file alongside any explicit inputs. For instance, a command that uses
 - Supply a title, moment and at least two distinct UTF-8 answer strings. Include newlines if needed. Choice names become directory names. Use short, distinct, portable names.
 - `files` maps virtual names to regular files beside the case. Omit it for an empty directory. Use flat names, without absolute paths, parent paths or symlinks.
 - Optional `args` follows the fixed program name `simulation`. `seed` is a nonzero unsigned 32-bit integer, default 1. `notices` is optional text shown during inspection.
-- Optional `prefix` is text for earlier prompts. The host returns prefix and answer in separate reads, even in a full run. Allow for libc buffering. After the answer, further reads see EOF. Use `--stdin` in place of a choice to pipe up to 1 MiB of exact answer bytes.
+- Optional `prefix` is text for earlier prompts. The host returns prefix and answer in separate reads, even in a full run. Allow for libc buffering. In the default one-shot mode, further reads see EOF after the answer. Use `--stdin` in place of a choice to pipe up to 1 MiB of exact answer bytes.
 
 ```sh
 node forkfile.mjs capture sim.wasm case.json -o crossing.fork
@@ -97,6 +123,12 @@ cmp from-hour-eight/stderr from-zero/stderr
 ```
 
 Check **each** choice against `run`, which executes the original Wasm without instrumentation in the same virtual environment. Then send the one `.fork` to someone with the reader. Keep the applicable licenses with your software. If a model never reaches an unanswered read, capture fails. A trap, failed rewind or nonzero guest exit stops the branch. There is no fallback that runs the warmup again.
+
+### Programs with more than one decision
+
+Set `"input": "lines"` in the case. Use one nonempty line per decision, including the final LF or CRLF. The same rule applies to each named answer and each line of an optional prefix. Use reusable presets and print the current question, units and valid range before each read. Flush stdout. Read and validate a whole line, for example with `fgets`. Reject invalid values with a nonzero exit. See [the three-tray driver](examples/trays/main.c) and [its case](examples/trays/case.json).
+
+The runtime stops at the next positive-length stdin read. It cannot tell a question from a request to check for EOF. Programs that read until EOF need the default one-shot mode. The line protocol prevents read-ahead into another answer. A line may still take several reads. `relay` rejects extra lines or a program that finishes. `resume` and uninterrupted `run` expect enough lines to finish and reject surplus lines. See [a full comparison](examples/README.md#three-successive-trays).
 
 ### Same solver, different inputs
 
@@ -129,6 +161,6 @@ node tests/check.mjs --build
 node tests/measure.mjs pump.wasm examples/pump/case.json examples/pump.fork speed=0.953
 ```
 
-The default suite checks both saved simulations, new decisions, divergence and return, malformed inputs, symlinks and failed writes. The build test holds distinct values in nested calls, consumes and unlinks an input before capture, then tests decisions chosen after capture. It also exercises memory growth, open file offsets, buffered writes, guest and host random state, logical time and failure cases.
+The default suite checks all three saved simulations, multiple handoffs, new decisions, divergence and return, malformed inputs, symlinks and failed writes. The build test holds distinct values in nested calls, consumes and unlinks an input before capture, then tests decisions chosen after capture. It checks the three-tray handoff against freshly built uninterrupted runs. A separate fixture creates nested questions dynamically and exercises memory growth, open file offsets, buffered writes, guest and host random state, logical time and failure cases.
 
 The measurement tests every named decision plus each optional answer after the checkpoint path. It alternates full runs and resumptions in fresh processes, comparing both streams and every file. Use whole-process `wall` for recipient latency. Internal times omit launch, output writes and shutdown. Resuming saves simulation work but adds decoding, instantiation and stack restoration. A compressed model and its inputs may be smaller, and a short native rerun may be faster. The main benefit is arriving at the same running decision with the warmup already complete.

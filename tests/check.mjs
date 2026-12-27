@@ -147,9 +147,142 @@ function reuse(spec) {
   console.log('Fresh starts, changed executable and options, interrupted and damaged builds passed')
 }
 
+function piped(input, ...args) {
+  return command(process.execPath, [cli, ...args], 0, input).stdout
+}
+
+function relayFixture(build) {
+  build(join(root, 'tests/relay.c'), 'relay.wasm')
+  const spec = {title:'Nested decisions', moment:'Continue or stop?', input:'lines',
+    prefix:'start\n', choices:{again:'again\n', stop:'stop\n'}, files:{ticket:'ticket'}}
+  const configure = settings => write('relay.json', JSON.stringify({...spec, ...settings}))
+  const capture = ['capture', 'relay.wasm', 'relay.json', '-o', 'nested-0']
+  write('ticket', 'one entry')
+  for (const invalid of [{input:'other'}, {prefix:'cut off'}, {choices:{a:'1\n2\n', b:'3\n'}}]) {
+    configure(invalid)
+    assert.match(fails(...capture), /input "lines"|newline/)
+    assert.ok(!fs.existsSync(path('nested-0')))
+  }
+  configure({})
+  run(...capture)
+  let prefix = ''
+  let prior
+  for (let i = 0; i <= 4; i++) {
+    const fork = 'nested-'+i
+    const {state, saved, entries} = unpack(read(fork))
+    assert.equal(state.lines, i+1)
+    assert.equal(state.offset, Buffer.byteLength(spec.prefix + prefix))
+    assert.equal(state.ticks, i+2)
+    assert.deepEqual(entries, [['history','']])
+    if (prior) {
+      assert.ok(saved.stack.length > prior.stack.length)
+      assert.equal(Buffer.byteLength(saved.memory,'base64'), Buffer.byteLength(prior.memory,'base64') + 65536)
+    }
+    prior = saved
+    run('resume', fork, 'stop', '-o', 'short-'+i)
+    piped(prefix+'stop\n', 'run', 'relay.wasm', 'relay.json', '--stdin', '-o', 'full-'+i)
+    compare('short-'+i, 'full-'+i)
+    if (i === 4) break
+    const line = randomBytes(17+i).toString('hex') + '\n'
+    piped(line, 'relay', fork, '--stdin', '-o', 'nested-'+(i+1))
+    prefix += line
+  }
+  assert.match(fails('relay', 'nested-0', 'stop', '-o', 'closed'), /without another question/)
+  assert.ok(!fs.existsSync(path('closed')))
+  console.log('Prefix, split reads, extra questions, growing memory, nested stack and buffered history passed')
+}
+
+function traysControl() {
+  // Use one fresh build for both paths, even if this toolchain differs
+  // from the one used for the bundled sample.
+  const dir = join(root, 'examples/trays')
+  const spec = join(dir, 'case.json')
+  command(process.env.WASI_CC || 'wasm32-wasi-clang', ['-O2', '-ffp-contract=off', '-Wl,--strip-all',
+    '-Wl,--max-memory=134217728', join(dir, 'main.c'), '-o', 'trays.wasm'])
+  run('capture', 'trays.wasm', spec, '-o', 'load.fork')
+  const a = 'slide=11.25\n'
+  const b = 'slide=6.' + String(randomBytes(1)[0]).padStart(3, '0') + '\n'
+  piped(a, 'relay', 'load.fork', '--stdin', '-o', 'pass1.fork')
+  piped(b, 'relay', 'pass1.fork', '--stdin', '-o', 'pass2.fork')
+  for (const n of ['0', '8.5', '14']) {
+    const c = 'slide=' + n + '\n'
+    piped(c, 'resume', 'pass2.fork', '--stdin', '-o', 'child-'+n)
+    piped(a+b+c, 'run', 'trays.wasm', spec, '--stdin', '-o', 'normal-'+n)
+    compare('child-'+n, 'normal-'+n)
+  }
+  console.log('Fresh three-tray build and new recipient decisions matched uninterrupted Wasm')
+}
+
+function relayExample() {
+  const original = fs.readFileSync(join(root, 'examples/trays.fork'))
+  write('trays.fork', original)
+  fs.chmodSync(path('trays.fork'), 0o444)
+  const first = 'slide=11.25\n', second = 'slide=6.125\n'
+  const next = (from, input, dest) => piped(input, 'relay', from, '--stdin', '-o', dest)
+  const records = [unpack(original)]
+  let from = 'trays.fork'
+  for (const [input, dest] of [[first, 'trays-2.fork'], [second, 'trays-3.fork']]) {
+    const before = read(from)
+    assert.match(next(from, input, dest), /Advance/)
+    run('relay', from, 'hold', '-o', dest+'-other')
+    assert.notDeepEqual(unpack(read(dest)).entries, unpack(read(dest+'-other')).entries)
+    next(from, input, dest+'-again')
+    assert.deepEqual(read(dest+'-again'), read(dest))
+    assert.deepEqual(read(from), before)
+    records.push(unpack(read(dest)))
+    from = dest
+  }
+  let history = Buffer.alloc(0)
+  for (const [i, {code, spec, state, entries}] of records.entries()) {
+    assert.equal(code, records[0].code)
+    assert.equal(spec.prefix, '')
+    assert.equal(state.lines, i)
+    assert.equal(state.offset, [0,first.length,first.length+second.length][i])
+    assert.equal(state.rng, [2721666575,2548481043,1291548673][i]) // 12, 13, 14 draws
+    assert.deepEqual(entries.map(([k]) => k), ['positions.csv']) // load.csv already unlinked
+    const file = Buffer.from(entries[0][1], 'base64')
+    assert.equal(state.fds.find(([,d]) => d.name === 'positions.csv')[1].pos, file.length)
+    assert.deepEqual(file.subarray(0, history.length), history)
+    assert.ok(file.length > history.length)
+    history = file
+    assert.match(Buffer.from(state.out, 'base64').toString(), new RegExp('Tray '+(i+1)+' of 3 .*further\\?\\n$'))
+  }
+  run('compare', from, '-o', 'ends')
+  for (const [choice, count] of [['hold',0], ['half',1], ['full',4]]) {
+    const name = 'ends/'+choice
+    assert.ok(read(name+'/stdout').toString().includes('Trays | 2, 3, '+count+' |'))
+    assert.deepEqual(read(name+'/files/positions.csv').subarray(0,history.length), history)
+    piped(first+second+records[0].spec.choices[choice], 'resume', 'trays.fork', '--stdin', '-o', 'all-'+choice)
+    compare(name, 'all-'+choice)
+    assert.equal(json(name+'/report.json').rng, 1553102460)
+    assert.ok(json(name+'/report.json').hostCalls < json('all-'+choice+'/report.json').hostCalls)
+  }
+  next('trays.fork', 'slide=11.25\r\n', 'crlf')
+  assert.equal(unpack(read('crlf')).state.offset, first.length+1)
+  assert.deepEqual(unpack(read('crlf')).entries, records[1].entries)
+  const reject = (reason, input, ...args) => {
+    assert.match(command(process.execPath, [cli, ...args, '-o','unused'], 1, input).stderr, reason)
+    assert.ok(!fs.existsSync(path('unused')))
+  }
+  for (const text of ['', '\n', '\r\n', 'slide=4', 'a\0\n', 's\rlide=2\n', first+second])
+    reject(/one nonempty answer/, text, 'relay','trays.fork','--stdin')
+  for (const text of ['slide=14.001\n', 'slide=1.0000\n', '2\n', 'slide=NaN\n'])
+    reject(/Guest exited.*Expected/, text, 'relay','trays-2.fork','--stdin')
+  reject(/one-shot/, '', 'relay', 'pump.fork', 'run')
+  reject(/Another answer/, '', 'resume', 'trays-2.fork', 'half')
+  reject(/Another answer/, '', 'compare', 'trays.fork')
+  reject(/unused input/, first+second, 'resume', from, '--stdin')
+  reject(/without another question/, '', 'relay', from, 'hold')
+  assert.match(fails('relay','trays.fork','hold','-o','trays-2.fork'), /Already exists/)
+  assert.deepEqual(unpack(read('trays-2.fork')), records[1])
+  assert.deepEqual(read('trays.fork'), original)
+  console.log('Successive independent choices, full trajectory, cursor, RNG, repeated files and invalid answers passed')
+}
+
 function fixture() {
   const cc = process.env.WASI_CC || 'wasm32-wasi-clang'
   const build = (src, dest) => command(cc, ['-O2', '-Wl,--strip-all', '-Wl,--max-memory=134217728', src, '-o', dest])
+  relayFixture(build)
   build(join(root, 'tests/state.c'), 'state.wasm')
   write('stock', 'abcdef')
   write('once', '!')
@@ -216,6 +349,8 @@ try {
   if (process.argv.includes('--build')) fixture()
   if (!process.argv.includes('--fixture-only')) {
     write('pump.fork', fs.readFileSync(join(root, 'examples/pump.fork')))
+    if (process.argv.includes('--build')) traysControl()
+    relayExample()
     const original = read('pump.fork')
     fs.chmodSync(path('pump.fork'), 0o444)
     const info = run('inspect', 'pump.fork')

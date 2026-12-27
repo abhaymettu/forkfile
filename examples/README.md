@@ -1,6 +1,6 @@
 # Building the examples
 
-The two trusted snapshots one directory below the project root run with Node.js alone. Rebuild only if you want to inspect, change or check the sender side. Commands below start at the root of the repository and use fresh output names.
+The three trusted snapshots one directory below the project root run with Node.js alone. Rebuild only if you want to inspect, change or check the sender side. Commands below start at the root of the repository and use fresh output names.
 
 Use a C compiler targeting wasm32-wasi Preview 1 with wasi-libc. The examples were built with Clang 18.1.3, LLD 18, compiler-rt for wasm32, wasi-libc revision 4362b18 and Binaryen 108 on Ubuntu 24.04. An equivalent WASI SDK compiler can produce different bytes. Use the same original module for the uninterrupted control. With WASI SDK, set `WASI_CC` to the absolute path of its `bin/wasm32-wasi-clang` or use its `bin/clang` with the WASI sysroot configured. The sender also needs `wasm-opt` on PATH.
 
@@ -73,6 +73,24 @@ cmp second-wide/stderr full-wide/stderr
 ```
 
 The second capture says `Reused`. The comparisons should be silent with the same toolchain. Try the same choice on `first.fork` and compare the saved positions in `files/positions.csv`.
+
+## Three successive trays
+
+[This driver](trays/main.c) uses the same Physac code. It reads a [load](trays/load.csv), applies seeded jitter and unlinks the input inside the virtual directory. The first question comes after 1,300 settling steps. At each question enter `slide=` and an additional distance from 0 to 14, with up to three decimal places. Each answer draws a new small lateral acceleration from the saved random stream and advances 560 steps. The next tray receives the marbles that cross the counting threshold during that window. One CSV stays open throughout. Its prior rows remain in the next file.
+
+```sh
+"$WASI_CC" -O2 -ffp-contract=off -Wl,--strip-all -Wl,--max-memory=134217728 examples/trays/main.c -o trays.wasm
+node forkfile.mjs capture trays.wasm examples/trays/case.json -o first.fork
+printf 'slide=11.25\n' | node forkfile.mjs relay first.fork --stdin -o second.fork
+printf 'slide=6.125\n' | node forkfile.mjs relay second.fork --stdin -o third.fork
+node forkfile.mjs resume third.fork full -o after-two
+printf 'slide=11.25\nslide=6.125\nslide=14\n' | node forkfile.mjs run trays.wasm examples/trays/case.json --stdin -o continuous
+diff -r after-two/files continuous/files
+cmp after-two/stdout continuous/stdout
+cmp after-two/stderr continuous/stderr
+```
+
+All three comparisons should be silent. The bundled build gives 2, 3 and 4 marbles in the trays with 3 left. The same procedure works with other adjustments made after capture. Use fresh output paths. The `hold`, `half` and `full` presets add 0, 7 and 14 units at the current question. Each line needs a terminator, including the last answer.
 
 ## Notices for linked code
 
