@@ -2,6 +2,7 @@
 // Physac calculates contacts, friction and motion. No state export.
 #include <stdio.h>
 #include <wasi/api.h>
+#include "../decision.h"
 #define PHYSAC_NO_THREADS
 #define PHYSAC_STANDALONE
 #define PHYSAC_IMPLEMENTATION
@@ -58,12 +59,18 @@ int main(void) {
     printf("How far should the gate slide for the next %d steps?\n", WINDOW);
     fflush(stdout);
 
-    switch (getchar()) {
-        case '0': break;
-        case '1': gate->position.x += 14; break;
-        case '2': gate->position.x += 42; break;
-        default: return 5;
+    char answer[ANSWER_SIZE];
+    int ok = read_answer(answer);
+    int slide = ok ? amount(answer, "gate=") : -1;
+    if (ok && !strcmp(answer, "0")) slide = 0;
+    else if (ok && !strcmp(answer, "1")) slide = 14000;
+    else if (ok && !strcmp(answer, "2")) slide = 42000;
+    else if (slide >= 0 && slide <= 42000) printf("Gate slide %.3f units.\n", slide / 1000.0);
+    else {
+        fputs("Expected 0, 1, 2 or gate=0 through gate=42 (up to 3 decimals).\n", stderr);
+        return 5;
     }
+    gate->position.x += slide / 1000.0f;
     int first = 0;
     for (int s = 1; s <= WINDOW; s++) {
         PhysicsStep();

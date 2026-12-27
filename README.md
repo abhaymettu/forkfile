@@ -4,7 +4,7 @@ Send a running simulation at an unanswered question. Open the same file offline,
 
 ## It's midnight. Should pump 9 run?
 
-A water network has just completed **4,059 hydraulic solves over 14 days**. Tank 2 is at **119.9320 ft**. Running the pump all night costs electricity. Leaving it off draws down the tank. What changes by 03:00?
+A water network has just completed **4,059 hydraulic solves over 14 days**. Tank 2 is at **119.9320 ft**. Running the pump costs electricity. Leaving it off draws down the tank. What changes by 03:00?
 
 You need **Node.js 22+**, [the reader](forkfile.mjs) and one trusted [pump.fork](examples/pump.fork). No npm install, compiler, source tree, remote service or sender connection. Run these commands from the checkout. If the two files are together, drop `examples/`.
 
@@ -21,24 +21,36 @@ node forkfile.mjs compare examples/pump.fork -o plans
 | `auto` | 111.91 ft | 90,933 | 74.75 kWh |
 | `run` | 127.99 ft | 331,951 | 288.33 kWh |
 
-Try a single branch again. Or pipe an answer, even one the sender didn't list, if the model accepts it. This one reads a single character.
+**Pick your own pump speed.** Set a fixed multiple of nominal speed from 0.900 to 1.100. The operator overrides the automatic triggers for three hours. Pipe one answer as text. The same file works for every value.
+
+```sh
+printf 'speed=0.953\n' | node forkfile.mjs resume examples/pump.fork --stdin -o slow
+printf 'speed=1.025\n' | node forkfile.mjs resume examples/pump.fork --stdin -o fast
+printf 'speed=0.953\n' | node forkfile.mjs resume examples/pump.fork --stdin -o slow-again
+cmp slow/files/tank.csv slow-again/files/tank.csv
+```
+
+At 95.3% speed the tank reaches **125.84 ft** on **251.15 kWh**. At 102.5% it reaches **129.10 ft** on **308.53 kWh**. The comparison after returning to 95.3% should be silent.
+
+Use a choice name to try just one preset.
 
 ```sh
 node forkfile.mjs resume examples/pump.fork stop -o again
 cmp plans/stop/files/tank.csv again/files/tank.csv
-printf 'a\n' | node forkfile.mjs resume examples/pump.fork --stdin -o my-plan
-cmp plans/auto/stdout my-plan/stdout
 ```
 
-Both comparisons should be silent. The terminal shows just the continuation on `resume`. Open `plans/run/files/tank.csv` to see the history already written at midnight followed by the new trajectory. The first 5,424 bytes are the same in every branch.
+The terminal shows just the continuation on `resume`. Open `plans/run/files/tank.csv` to see the history already written at midnight followed by the new trajectory. The first 5,424 bytes are the same in every branch.
 
-Each output path must be new. A branch contains full `stdout` and `stderr`, the final virtual directory in `files/`, and `report.json` with source and file hashes, host counters and variable timings. Opening the checkpoint again ignores past branch directories.
+Use a new output path inside an existing directory. A branch contains full `stdout` and `stderr`, the final virtual directory in `files/`, and `report.json` with source and file hashes, host counters and variable timings. Opening the checkpoint again ignores past branch directories.
 
 **Another model** uses Physac to settle twelve marbles above a sliding gate. After 1,300 steps, choose the opening for the next 560. Hold, narrow and wide deliver **0, 2 and 9** marbles respectively. The trajectories are in `tray/*/files/positions.csv`.
 
 ```sh
 node forkfile.mjs compare examples/hopper.fork -o tray
+printf 'gate=22.5\n' | node forkfile.mjs resume examples/hopper.fork --stdin -o middle
 ```
+
+A slide of **22.5 units** delivers **4 marbles**. Try any slide between 0 and 42. Both examples accept up to three decimal places, no spaces or signs, and an optional final newline. The model checks the whole answer. For example, `1.5` fails instead of silently selecting preset `1`.
 
 Both examples are teaching models. [Build instructions, sources, changes and license notices](examples/README.md) accompany the snapshots.
 
@@ -101,9 +113,9 @@ node tests/check.mjs
 # Also compile and capture a fixture, with WASI_CC and wasm-opt configured
 node tests/check.mjs --build
 # After building the pump example
-node tests/measure.mjs pump.wasm examples/pump/case.json examples/pump.fork
+node tests/measure.mjs pump.wasm examples/pump/case.json examples/pump.fork speed=0.953
 ```
 
-The build test holds distinct values in nested calls, consumes and unlinks an input before capture, then tests decisions chosen after capture. It also exercises memory growth, open file offsets, buffered writes, guest and host random state, logical time and failure cases.
+The default suite checks both saved simulations, new decisions, divergence and return, malformed inputs, symlinks and failed writes. The build test holds distinct values in nested calls, consumes and unlinks an input before capture, then tests decisions chosen after capture. It also exercises memory growth, open file offsets, buffered writes, guest and host random state, logical time and failure cases.
 
-The measurement alternates full runs and resumptions in fresh processes, comparing both streams and every file. Use whole-process `wall` for recipient latency. Internal times omit launch, output writes and shutdown. Resuming saves simulation work but adds decoding, instantiation and stack restoration. A compressed model and its inputs may be smaller, and a short native rerun may be faster. The main benefit is arriving at the same running decision with the warmup already complete.
+The measurement tests every named decision plus each optional answer after the checkpoint path. It alternates full runs and resumptions in fresh processes, comparing both streams and every file. Use whole-process `wall` for recipient latency. Internal times omit launch, output writes and shutdown. Resuming saves simulation work but adds decoding, instantiation and stack restoration. A compressed model and its inputs may be smaller, and a short native rerun may be faster. The main benefit is arriving at the same running decision with the warmup already complete.

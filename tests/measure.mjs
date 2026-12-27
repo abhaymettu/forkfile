@@ -8,30 +8,34 @@ import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 
 const cli = resolve(import.meta.dirname, '../forkfile.mjs')
-const [moduleFile, caseFile, forkFile] = process.argv.slice(2)
+const [moduleFile, caseFile, forkFile, ...extra] = process.argv.slice(2)
 assert(forkFile, 'Give the original .wasm, case.json and .fork')
 const spec = JSON.parse(readFileSync(caseFile))
 const inputs = [moduleFile, caseFile, ...Object.values(spec.files ?? {}).map(f => join(dirname(caseFile), f))]
 const data = inputs.map(f => readFileSync(f))
+const decisions = [
+  ...Object.keys(spec.choices).map(choice => ({choice})),
+  ...extra.map(input => ({choice: '--stdin', input}))
+]
 const scratch = mkdtempSync(join(tmpdir(), 'forkfile-measure-'))
 const rows = []
 
-function execute(mode, choice, dest) {
+function execute(mode, {choice, input}, dest) {
   const args = mode === 'run' ? [moduleFile, caseFile] : [forkFile]
   const start = performance.now()
-  const proc = spawnSync(process.execPath, [cli, mode, ...args, choice, '-o', dest], {timeout: 60000})
+  const proc = spawnSync(process.execPath, [cli, mode, ...args, choice, '-o', dest], {timeout: 60000, input})
   const wall = performance.now() - start
   assert.equal(proc.status, 0, String(proc.stderr))
   const {elapsedMs, guestMs, rewindMs, hostCalls} = JSON.parse(readFileSync(join(dest, 'report.json')))
-  rows.push({choice, mode, wall, elapsedMs, guestMs, rewindMs, hostCalls})
+  rows.push({choice, input, mode, wall, elapsedMs, guestMs, rewindMs, hostCalls})
 }
 
 try {
-  let i = 0
   for (let repeat = 0; repeat < 4; ++repeat) {
-    for (const choice of Object.keys(spec.choices)) {
-      const base = join(scratch, String(i++))
-      for (const mode of i % 2 ? ['run', 'resume'] : ['resume', 'run']) execute(mode, choice, base + mode)
+    for (const [i, decision] of decisions.entries()) {
+      const base = join(scratch, repeat+'-'+i)
+      const order = (repeat + i) % 2 ? ['resume', 'run'] : ['run', 'resume']
+      for (const mode of order) execute(mode, decision, base + mode)
       const names = readdirSync(base+'run/files')
       assert.deepEqual(names, readdirSync(base+'resume/files'))
       for (const f of ['stdout', 'stderr', ...names.map(n => 'files/' + n)]) {

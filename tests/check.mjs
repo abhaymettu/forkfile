@@ -32,6 +32,34 @@ function compare(a, b) {
   }
 }
 
+// Only the program interprets the text. A new input must affect actual
+// trajectory bytes in the open file, even when the saved path is read-only.
+function physical(model, decision, summary, trace, presets, other, bad) {
+  const file = model + '.fork'
+  const original = read(file)
+  fs.chmodSync(path(file), 0o444)
+  const saved = unpack(original)
+  const history = Buffer.from(saved.entries.find(([key]) => key === trace)[1], 'base64')
+  const input = (value, dest, status = 0) => command(process.execPath,
+    [cli, 'resume', file, '--stdin', '-o', dest], status, value)
+  const name = model+'-custom'
+  const reply = input(decision+'\n', name)
+  assert.match(reply.stdout, summary)
+  const trajectory = read(name+'/files/'+trace)
+  assert.deepEqual(trajectory.subarray(0,history.length), history)
+  for (const dir of presets) assert.notDeepEqual(trajectory, read(dir+'/files/'+trace))
+  input(other, name+'-other')
+  assert.notDeepEqual(trajectory, read(name+'-other/files/'+trace))
+  input(decision+'\r\n', name+'-again')
+  compare(name, name+'-again')
+  for (const value of ['', '1.5', '1\n0', '1\0', '0'.repeat(64), decision+'x', ...bad]) {
+    assert.match(input(value, 'invalid', 1).stderr, /Guest exited.*Expected/)
+    assert.ok(!fs.existsSync(path('invalid')))
+  }
+  assert.deepEqual(read(file), original)
+  console.log(model+' physical input, divergent paths, return and invalid decisions passed')
+}
+
 function fixture() {
   const cc = process.env.WASI_CC || 'wasm32-wasi-clang'
   const build = (src, dest) => command(cc, ['-O2', '-Wl,--strip-all', '-Wl,--max-memory=134217728', src, '-o', dest])
@@ -125,6 +153,14 @@ try {
     for (const [name, n] of [['hold',0],['narrow',2],['wide',9]]) {
       assert.ok(read('tray/'+name+'/stdout').toString().includes('Step 1860   '+n+' delivered'))
     }
+    physical('hopper', 'gate=22.5', /4 delivered/, 'positions.csv',
+      ['tray/narrow','tray/hold','tray/wide'], 'gate=27.375',
+      ['gate=42.001','gate=-1','gate=NaN','gate=','gate=2.1234','gate=1.','gate=13\n\n'])
+    physical('pump', 'speed=0.953', /speed 0.953/, 'tank.csv',
+      ['run','stop','auto'], 'speed=1.025',
+      ['speed=0.899','speed=1.101','speed=01','speed=1e0','speed=1.0001'])
+    assert.match(fails('resume','pump.fork','run','-o','missing/branch'), /Create missing first/)
+    assert.ok(!fs.existsSync(path('missing')))
     linked('resume', 'pump.fork', 'run', '-o', 'again')
     compare('again', 'run')
     assert.match(fails('resume','pump.fork','stop','-o','again'), /Already exists/)

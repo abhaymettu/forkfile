@@ -643,6 +643,9 @@ function main([cmd, ...args]) {
   const expected = {resume: 4, compare: 3, capture: 4, run: 5}
   check(own(expected, cmd) && args.length === expected[cmd] && args.at(-2) === '-o', usage)
   const dest = args.at(-1)
+  const parent = dirname(dest)
+  check(fs.statSync(parent, {throwIfNoEntry: false})?.isDirectory(),
+    `Output parent must be an existing directory. Create ${parent} first or choose another path`)
   check(!fs.existsSync(dest), `Already exists. Choose a new output path instead of ${dest}`)
   const start = performance.now()
   if (cmd === 'resume' || cmd === 'compare') {

@@ -6,7 +6,7 @@ Use a C compiler targeting wasm32-wasi Preview 1 with wasi-libc. The examples we
 
 ## Day 15 at midnight
 
-[OpenWaterAnalytics EPANET 2.3.5](https://github.com/OpenWaterAnalytics/EPANET/tree/v2.3.5) solves the hydraulics of its Example Network 1. [Our driver](pump/main.c) asks for one character after 14 simulated days on automatic controls. The operator can hold pump 9 off, run it for three hours or leave its level triggers in control. Compare the water left in tank 2 with the electricity consumed. This is a teaching network.
+[OpenWaterAnalytics EPANET 2.3.5](https://github.com/OpenWaterAnalytics/EPANET/tree/v2.3.5) solves the hydraulics of its Example Network 1. [Our driver](pump/main.c) asks for a pump command after 14 simulated days on automatic controls. The operator can hold pump 9 off, run it for three hours or leave its level triggers in control. A custom `speed=` answer sets the toolkit’s `EN_SETTING` for pump 9 and disables the two automatic controls. The speed multiplier is a scenario parameter bounded to 0.900–1.100. Compare the water left in tank 2 with the electricity consumed. This is a teaching network.
 
 The program calls the toolkit's regular hydraulic step functions. It keeps a CSV open and flushes it at the decision. EPANET's report still has buffered data at that point. Neither file is a restart input. The example disables results saving with `EN_NOSAVE`. EPANET hydraulic result files are useful for reusing a past flow history in a water quality analysis. They do not resume this live solver and caller at an unanswered input.
 
@@ -24,19 +24,36 @@ cmp from-zero/stderr from-midnight/stderr
 
 All three comparisons should be silent. Automatic control turns the pump on at 02:12:44 in this build. Compare identical Wasm builds for byte equality. A native build can round individual samples differently.
 
+For a value chosen after capture, run both paths with exactly the same answer.
+
+```sh
+printf 'speed=0.953\n' | node forkfile.mjs run pump.wasm examples/pump/case.json --stdin -o full-speed-test
+printf 'speed=0.953\n' | node forkfile.mjs resume midnight.fork --stdin -o resumed-speed-test
+diff -r full-speed-test/files resumed-speed-test/files
+cmp full-speed-test/stdout resumed-speed-test/stdout
+cmp full-speed-test/stderr resumed-speed-test/stderr
+```
+
 The original [network](pump/Net1.inp), [authors](pump/AUTHORS) and [MIT license](pump/LICENSE) travel with the saved model. Preserve the authors and license with any redistributed copies.
 
 ## A gate above a passing tray
 
-[Physac 1.1](https://github.com/victorfisac/Physac/tree/587b63926010593eedf29ef74e3aa22c1a507925) is Victor Fisac's C rigid-body engine. The [unmodified header](hopper/physac.h) includes its zlib/libpng notice. The [example](hopper/main.c) drives the internal fixed step directly, without the wall-clock wrapper, graphics or threads. A seeded random stream perturbs the starting positions. After 1,300 steps a tray passes under the hopper. Choose a gate displacement of 0, 14 or 42 simulation units. Count centers below the outlet at step 1,860. This is an illustration of contact dynamics.
+[Physac 1.1](https://github.com/victorfisac/Physac/tree/587b63926010593eedf29ef74e3aa22c1a507925) is Victor Fisac's C rigid-body engine. The [unmodified header](hopper/physac.h) includes its zlib/libpng notice. The [example](hopper/main.c) drives the internal fixed step directly, without the wall-clock wrapper, graphics or threads. A seeded random stream perturbs the starting positions. After 1,300 steps a tray passes under the hopper. Choose a gate displacement of 0, 14 or 42 simulation units, or supply a custom distance with `gate=` between 0 and 42. Count centers below the outlet at step 1,860. This is an illustration of contact dynamics.
 
 ```sh
 "$WASI_CC" -O2 -ffp-contract=off -Wl,--strip-all -Wl,--max-memory=134217728 examples/hopper/main.c -o hopper.wasm
 node forkfile.mjs capture hopper.wasm examples/hopper/case.json -o gate.fork
 node forkfile.mjs compare gate.fork -o tray
+printf 'gate=22.5\n' | node forkfile.mjs run hopper.wasm examples/hopper/case.json --stdin -o full-slide
+printf 'gate=22.5\n' | node forkfile.mjs resume gate.fork --stdin -o resumed-slide
+diff -r full-slide/files resumed-slide/files
+cmp full-slide/stdout resumed-slide/stdout
+cmp full-slide/stderr resumed-slide/stderr
 ```
 
 The bundled build delivers 0, 2 or 9 of the 12 marbles for hold, narrow or wide. Each `positions.csv` contains the same settling history and the subsequent motion for that choice.
+
+Both drivers share [a single-answer parser](decision.h). It accepts one named preset’s exact bytes or the appropriate `key=value` syntax. Use at most three decimal places, an optional LF or CRLF terminator and EOF. Signs, leading zeros, overlong answers, extra lines, embedded NUL bytes and out-of-range values fail. The runtime only transports bytes.
 
 ## Notices for linked code
 

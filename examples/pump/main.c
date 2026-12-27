@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "epanet2_2.h"
+#include "../decision.h"
 
 #define EN(call) do { int err = (call); if (err) { \
     fprintf(stderr, "%s returned %d\n", #call, err); exit(1); } } while(0)
@@ -21,16 +22,24 @@ static int dispatch(EN_Project p, int pump, int tank, int solves) {
     puts("Pump 9 for the next three hours? 0 stop, 1 run, a automatic");
     puts("READY");
     if (fflush(stdout)) return 2;
-    int cmd = getchar();
-    if (cmd == 'a') return 0;
-    if (cmd != '0' && cmd != '1') {
-        fputs("Expected 0, 1 or a at the pump decision.\n", stderr);
+    char answer[ANSWER_SIZE];
+    int ok = read_answer(answer);
+    if (ok && !strcmp(answer, "a")) return 0;
+    int preset = ok && (!strcmp(answer, "0") || !strcmp(answer, "1"));
+    int speed = ok ? amount(answer, "speed=") : -1;
+    if (!preset && (speed < 900 || speed > 1100)) {
+        fputs("Expected 0, 1, a or speed=0.900 through speed=1.100 (up to 3 decimals).\n", stderr);
         return 2;
     }
     // Replace the two level-triggered controls only in the manual scenarios.
     EN(EN_setcontrolenabled(p, 1, 0));
     EN(EN_setcontrolenabled(p, 2, 0));
-    EN(EN_setlinkvalue(p, pump, EN_STATUS, cmd - '0'));
+    if (preset) {
+        EN(EN_setlinkvalue(p, pump, EN_STATUS, answer[0] - '0'));
+    } else {
+        EN(EN_setlinkvalue(p, pump, EN_SETTING, speed / 1000.0));
+        printf("Pump 9 speed %.3f times nominal for three hours.\n", speed / 1000.0);
+    }
     return 0;
 }
 

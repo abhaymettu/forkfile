@@ -1,6 +1,6 @@
 {
   "title": "EPANET | Shift the pump load",
-  "moment": "After 14 days on automatic control, choose whether to run pump 9 for the next three hours.",
+  "moment": "After 14 days on automatic control, choose pump 9 for three hours. Or pipe speed=0.900 to speed=1.100 in nominal speed units via --stdin (up to 3 decimals).",
   "choices": {"stop": "0\n", "run": "1\n", "auto": "a\n"},
   "files": {"Net1.inp": "Net1.inp", "LICENSE": "LICENSE", "AUTHORS": "AUTHORS"},
   "notices": "OWA EPANET 2.3.5, MIT license. Original AUTHORS and LICENSE included. Example network only.",
