@@ -55,6 +55,25 @@ The bundled build delivers 0, 2 or 9 of the 12 marbles for hold, narrow or wide.
 
 Both drivers share [a single-answer parser](decision.h). It accepts one named preset’s exact bytes or the appropriate `key=value` syntax. Use at most three decimal places, an optional LF or CRLF terminator and EOF. Signs, leading zeros, overlong answers, extra lines, embedded NUL bytes and out-of-range values fail. The runtime only transports bytes.
 
+### Reuse the solver with another seed
+
+Once you have `hopper.wasm`, create a second case with a different initial arrangement. The build contains the transformed command and checksums. Both snapshots include the full program, each with its own history.
+
+```sh
+node -e 'const c = require("./examples/hopper/case.json"); c.seed = 1973; require("node:fs").writeFileSync("other.json", JSON.stringify(c), {flag:"wx"})'
+node forkfile.mjs capture hopper.wasm examples/hopper/case.json --reuse hopper.prep -o first.fork
+node forkfile.mjs capture hopper.wasm other.json --reuse hopper.prep -o second.fork
+node forkfile.mjs capture hopper.wasm other.json -o cold.fork
+cmp second.fork cold.fork
+node forkfile.mjs resume second.fork wide -o second-wide
+node forkfile.mjs run hopper.wasm other.json wide -o full-wide
+diff -r second-wide/files full-wide/files
+cmp second-wide/stdout full-wide/stdout
+cmp second-wide/stderr full-wide/stderr
+```
+
+The second capture says `Reused`. The comparisons should be silent with the same toolchain. Try the same choice on `first.fork` and compare the saved positions in `files/positions.csv`.
+
 ## Notices for linked code
 
 Keep these compiler and C library notices with the example binaries. The [wasi-libc notices](licenses/wasi-libc.txt) include musl and cloudlibc. See also [compiler-rt and the LLVM exceptions](licenses/compiler-rt.txt) and the [Apache 2.0 license](licenses/Apache-2.0.txt). Forkfile uses Binaryen as an external build tool.

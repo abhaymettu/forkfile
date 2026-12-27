@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Forkfile v1. Everything a recipient needs apart from Node and a trusted .fork.
 import * as fs from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { gzipSync, gunzipSync } from 'node:zlib'
@@ -176,19 +176,71 @@ function profile(bytes, expose = false) {
   return {compiled, keys, bytes: expose ? Buffer.concat(output) : bytes}
 }
 
+// The sender can pin the result of this exact transformation. Change the
+// revision for incompatible changes outside Binaryen (e.g. global exports).
+const recipe = {
+  revision: 1, tool: 'wasm-opt', cores: '1',
+  args: ['-', '--asyncify', '-O1', '--pass-arg=asyncify-imports@wasi_snapshot_preview1.fd_read', '-o', '-']
+}
+
 export function prepare(raw) {
   const {compiled} = profile(raw)
   check(!WebAssembly.Module.exports(compiled).some(e => /^(asyncify_|__fork_g)/.test(e.name)),
     'Capture the original WASI command before Asyncify')
-  const proc = spawnSync('wasm-opt', ['-', '--asyncify', '-O1',
-    '--pass-arg=asyncify-imports@wasi_snapshot_preview1.fd_read', '-o', '-'], {
+  const proc = spawnSync(recipe.tool, recipe.args, {
     input: raw, maxBuffer: MAX_CODE, timeout: 60_000,
-    env: {PATH: process.env.PATH, BINARYEN_CORES: '1'}
+    env: {PATH: process.env.PATH, BINARYEN_CORES: recipe.cores}
   })
   check(!proc.error, `Capture needs Binaryen wasm-opt on PATH (${proc.error?.message})`)
   check(proc.status === 0, `Binaryen failed. ${proc.stderr.toString().slice(0,900)}`)
-  const instrumented = profile(proc.stdout, true).bytes
-  return profile(instrumented)
+  return preparedProgram(profile(proc.stdout, true).bytes)
+}
+
+function preparedProgram(bytes) {
+  const program = profile(bytes)
+  const exports = new Map(WebAssembly.Module.exports(program.compiled).map(e => [e.name, e.kind]))
+  check(program.keys.every(k => exports.get(k.name) === 'global') &&
+    ['get_state','start_unwind','stop_unwind','start_rewind','stop_rewind'].every(
+      name => exports.get('asyncify_' + name) === 'function'), 'Incomplete Asyncify preparation')
+  return program
+}
+
+// Only transformed Wasm crosses captures. A hit pins the previous build,
+// even on a machine with a different (or absent) optimizer.
+const BUILD = Buffer.from('FORKPRE\x01')
+const digest = data => Buffer.from(hash(data), 'hex')
+
+// A hard link publishes only complete bytes, without replacing a concurrent
+// writer. Concurrent captures of the exact same build may both succeed.
+function publishBuild(path, payload) {
+  const data = Buffer.concat([BUILD, digest(payload), payload])
+  const dir = fs.mkdtempSync(join(dirname(path), '.forkfile-'))
+  const temp = join(dir, 'build')
+  try {
+    writeNew(temp, data)
+    fs.linkSync(temp, path)
+  } catch (error) {
+    if (error.code !== 'EEXIST' || !read(path, data.length).equals(data)) throw error
+  } finally { fs.rmSync(dir, {recursive: true, force: true}) }
+}
+
+function reusable(raw, path, dest) {
+  const canonical = p => join(fs.realpathSync(dirname(p)), basename(p)).toLowerCase()
+  check(canonical(path) !== canonical(dest), 'Choose separate paths for --reuse and the checkpoint')
+  const source = digest(raw)
+  const options = digest(JSON.stringify(recipe))
+  if (!fs.lstatSync(path, {throwIfNoEntry: false})) {
+    const program = prepare(raw)
+    return {program, publish: () => publishBuild(path, Buffer.concat([source, options, program.bytes]))}
+  }
+  const data = read(path, MAX_CODE + BUILD.length + 96)
+  const payload = data.subarray(BUILD.length + 32)
+  const hint = 'Choose a new --reuse file or omit --reuse'
+  check(data.subarray(0, BUILD.length).equals(BUILD) && payload.length > 64 &&
+    data.subarray(BUILD.length, BUILD.length + 32).equals(digest(payload)), 'Damaged prepared file. ' + hint)
+  check(payload.subarray(0, 32).equals(source), 'Different Wasm executable. ' + hint)
+  check(payload.subarray(32, 64).equals(options), 'Preparation settings changed. ' + hint)
+  return {program: preparedProgram(payload.subarray(64))}
 }
 
 // Virtual Preview 1 host. Nothing here opens a real descriptor, samples the
@@ -630,22 +682,31 @@ const usage = `Forkfile  ·  share a decision inside a running simulation
   node forkfile.mjs compare FILE.fork -o NEW_DIRECTORY
 
 For senders
-  node forkfile.mjs capture COMMAND.wasm CASE.json -o FILE.fork
+  node forkfile.mjs capture COMMAND.wasm CASE.json [--reuse BUILD] -o FILE.fork
   node forkfile.mjs run COMMAND.wasm CASE.json CHOICE -o NEW_DIRECTORY
 
 Use --stdin in place of CHOICE to pipe a new decision.\nInspect only reads data. Other commands execute trusted WebAssembly.
-Capture needs Binaryen wasm-opt. All commands work offline.`
+Capture needs Binaryen wasm-opt on the first build. All commands work offline.
+--reuse creates or checks a private build file. Each capture starts a new simulation.`
 
 function main([cmd, ...args]) {
   if (!cmd || ['-h','--help','help'].includes(cmd)) return console.log(usage)
   const path = args[0]
   if (cmd === 'inspect' && args.length === 1) return inspect(unpack(read(path, 181 * MiB)))
+  let build
+  if (cmd === 'capture' && args.length === 6) {
+    const index = args[2] === '--reuse' ? 2 : 4
+    check(args[index] === '--reuse' && args[index+1], usage)
+    build = args.splice(index, 2)[1]
+  }
   const expected = {resume: 4, compare: 3, capture: 4, run: 5}
   check(own(expected, cmd) && args.length === expected[cmd] && args.at(-2) === '-o', usage)
   const dest = args.at(-1)
   const parent = dirname(dest)
-  check(fs.statSync(parent, {throwIfNoEntry: false})?.isDirectory(),
-    `Output parent must be an existing directory. Create ${parent} first or choose another path`)
+  for (const dir of build ? [parent, dirname(build)] : [parent]) {
+    check(fs.statSync(dir, {throwIfNoEntry: false})?.isDirectory(),
+      `Output parent must be an existing directory. Create ${dir} first or choose another path`)
+  }
   check(!fs.existsSync(dest), `Already exists. Choose a new output path instead of ${dest}`)
   const start = performance.now()
   if (cmd === 'resume' || cmd === 'compare') {
@@ -662,13 +723,15 @@ function main([cmd, ...args]) {
     const branch = execute(profile(raw), config, args[2])
     return result(dest, branch, {mode: cmd, choice: args[2], source: hash(raw), elapsedMs: elapsed(start)})
   }
-  const program = prepare(raw)
+  const {program, publish} = build ? reusable(raw, build, dest) : {program: prepare(raw)}
   const prepared = elapsed(start)
   const {captured, warmupMs, captureMs} = execute(program, config)
   const t = performance.now()
   const bytes = pack(program, captured)
+  if (publish) publish()
   writeNew(dest, bytes)
   const stored = elapsed(t)
+  if (build) console.log(visible(`${publish ? 'Prepared' : 'Reused'} ${build}  ·  fresh simulation`))
   inspect(unpack(bytes))
   console.log(visible(`Saved ${dest}  ·  ${bytes.length} B\nPrepare ${prepared} ms   Warmup ${warmupMs.toFixed(3)} ms   Capture ${captureMs} ms   Compress and write ${stored} ms`))
 }

@@ -14,8 +14,8 @@ const write = (name, contents) => fs.writeFileSync(path(name), contents)
 const cli = join(root, 'forkfile.mjs')
 const json = name => JSON.parse(read(name))
 
-function command(exe, args, expected = 0, input) {
-  const p = spawnSync(exe, args, {cwd: temp, encoding: 'utf8', timeout: 60000, input})
+function command(exe, args, expected = 0, input, env) {
+  const p = spawnSync(exe, args, {cwd: temp, encoding: 'utf8', timeout: 60000, input, env})
   if (p.error) throw p.error
   assert.equal(p.status, expected, `${exe} ${args.join(' ')}\n${p.stderr}\n${p.stdout}`)
   return p
@@ -58,6 +58,93 @@ function physical(model, decision, summary, trace, presets, other, bad) {
   }
   assert.deepEqual(read(file), original)
   console.log(model+' physical input, divergent paths, return and invalid decisions passed')
+}
+
+function reuse(spec) {
+  const capture = ['capture','state.wasm','case.json']
+  const build = 'solver.prep'
+  const fresh = [...capture, '--reuse', build, '-o']
+  const noTool = {PATH: path('absent')}
+  const offline = (args, status = 0, script = cli) =>
+    command(process.execPath, [script, ...args], status, undefined, noTool)
+  const configure = prefix => write('case.json', JSON.stringify({...spec, prefix}))
+  configure('2')
+  // Simulate the process disappearing between the private write and link.
+  // A retry must ignore even a complete leftover staging file.
+  write('interrupt.mjs', `
+    import fs from 'node:fs'
+    import {syncBuiltinESMExports} from 'node:module'
+    fs.linkSync = () => process.exit(86)
+    syncBuiltinESMExports()
+  `)
+  command(process.execPath, ['--import', './interrupt.mjs', cli, ...fresh, 'first.fork'], 86)
+  assert.ok(!fs.existsSync(path(build)) && !fs.existsSync(path('first.fork')))
+  assert.ok(fs.readdirSync(temp).some(s => s.startsWith('.forkfile-')))
+  assert.match(run(...fresh, 'first.fork'), /Prepared solver.prep/)
+  assert.deepEqual(read('first.fork'), read('2.fork'))
+  const original = read(build)
+  const code = Buffer.from(unpack(read('first.fork')).code, 'base64')
+  assert.equal(original.length, 104 + code.length)
+  assert.deepEqual(original.subarray(104), code)
+  fs.chmodSync(path(build), 0o400)
+  configure('7')
+  assert.match(offline([...fresh, 'second.fork']).stdout, /Reused solver.prep/)
+  assert.deepEqual(read('second.fork'), read('7.fork'))
+  write('notes', 'new input only\n')
+  write('case.json', JSON.stringify({...spec, prefix:'7', seed:42, args:['q2']}))
+  offline([...capture, '-o', 'new.fork', '--reuse', build])
+  const saved = unpack(read('new.fork'))
+  assert.notEqual(saved.state.rng, unpack(read('7.fork')).state.rng)
+  assert.equal(saved.state.ticks, 1)
+  assert.deepEqual(saved.spec.args, ['q2'])
+  run('run', 'state.wasm', 'case.json', 'left', '-o', 'new-full')
+  run('resume', 'new.fork', 'left', '-o', 'new-branch')
+  compare('new-full', 'new-branch')
+  assert.match(read('new-branch/files/notes').toString(), /^new input only\nbuffered 7\n/)
+  fs.unlinkSync(path('notes'))
+  assert.match(offline([...fresh,'missing.fork'], 1).stderr, /notes/)
+  assert.ok(!fs.existsSync(path('missing.fork')))
+  write('notes', 'yesterday\n')
+  configure('2')
+  offline([...fresh, 'again.fork'])
+  assert.deepEqual(read('again.fork'), read('first.fork'))
+
+  const reject = (file, reason, script) => {
+    const args = [...capture,'--reuse',file,'-o','bad.fork']
+    assert.match(offline(args, 1, script).stderr, reason)
+    assert.ok(!fs.existsSync(path('bad.fork')))
+  }
+  reject('./bad.fork', /separate paths/)
+  reject('missing-dir/build', /Create missing-dir first/)
+  reject('empty.prep', /wasm-opt/)
+  assert.ok(!fs.existsSync(path('empty.prep')))
+  fs.symlinkSync(build, path('link.prep'))
+  reject('link.prep', /regular file/)
+  for (const bytes of [original.subarray(0,20), original.subarray(0,-1), read('first.fork')]) {
+    write('partial', bytes)
+    reject('partial', /Damaged prepared/)
+    assert.deepEqual(read('partial'), bytes)
+  }
+  const corrupt = Buffer.from(original)
+  corrupt[corrupt.length-1] ^= 1
+  write('partial', corrupt)
+  reject('partial', /Damaged prepared/)
+  // Same path, size and valid module, with one data byte changed.
+  const raw = read('state.wasm')
+  const different = Buffer.from(raw)
+  const pos = different.indexOf('entered once')
+  assert.ok(pos >= 0)
+  different[pos] = 69
+  assert.ok(WebAssembly.validate(different))
+  write('state.wasm', different)
+  reject(build, /Different Wasm/)
+  write('state.wasm', raw)
+  write('changed.mjs', fs.readFileSync(cli, 'utf8').replace("'-O1'", "'-O2'"))
+  reject(build, /Preparation settings changed/, path('changed.mjs'))
+  assert.deepEqual(read(build), original)
+  assert.match(fails(...fresh, 'first.fork'), /Already exists/)
+  assert.deepEqual(read('first.fork'), read('2.fork'))
+  console.log('Fresh starts, changed executable and options, interrupted and damaged builds passed')
 }
 
 function fixture() {
@@ -110,6 +197,7 @@ function fixture() {
     }
     assert.deepEqual(read(fork), initial)
   }
+  reuse(spec)
   write('case.json', JSON.stringify({...spec, files: {x:'../stock'}}))
   assert.match(fails('capture','state.wasm','case.json','-o','bad.fork'), /portable filename/)
   write('case.json', JSON.stringify(spec))
@@ -118,7 +206,8 @@ function fixture() {
   assert.match(fails('capture','bad.wasm','case.json','-o','bad.fork'), /Unsupported import env.io/)
   write('no-pause.c', '#include <stdio.h>\nint main(int argc, char **argv){return argc > 10 ? getchar() : 0;}')
   build('no-pause.c', 'end.wasm')
-  assert.match(fails('capture','end.wasm','case.json','-o','bad.fork'), /without a pending/)
+  assert.match(fails('capture','end.wasm','case.json','--reuse','end.prep','-o','bad.fork'), /without a pending/)
+  assert.ok(!fs.existsSync(path('end.prep')))
   assert.ok(!fs.existsSync(path('bad.fork')))
   console.log('Nested locals, virtual host and rejected states passed')
 }

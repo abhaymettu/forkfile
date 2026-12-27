@@ -56,7 +56,7 @@ Both examples are teaching models. [Build instructions, sources, changes and lic
 
 ## Capture an existing program
 
-Start with a trusted, single-threaded **wasm32-wasi Preview 1 command** that exports `_start` and `memory`. The sender also needs Binaryen's `wasm-opt` on PATH. We used Binaryen 108. If your program already asks for input at the decision, you may need no code changes. For a simulation library, write a small driver that advances the model and asks the question. A typical decision looks like this.
+Start with a trusted, single-threaded **wasm32-wasi Preview 1 command** that exports `_start` and `memory`. The sender needs Binaryen's `wasm-opt` on PATH to prepare the command. We used Binaryen 108. If your program already asks for input at the decision, you may need no code changes. For a simulation library, write a small driver that advances the model and asks the question. A typical decision looks like this.
 
 ```c
 printf("Hour %d. Open gate 1 or 2?\n", hour);
@@ -97,6 +97,19 @@ cmp from-hour-eight/stderr from-zero/stderr
 ```
 
 Check **each** choice against `run`, which executes the original Wasm without instrumentation in the same virtual environment. Then send the one `.fork` to someone with the reader. Keep the applicable licenses with your software. If a model never reaches an unanswered read, capture fails. A trap, failed rewind or nonzero guest exit stops the branch. There is no fallback that runs the warmup again.
+
+### Same solver, different inputs
+
+Add **`--reuse solver.prep`** to pay for the Binaryen transformation once. The first capture creates a private build file. Later captures can run in separate processes without Binaryen. Each one reads the current case and its files, starts the solver from zero and advances to its own question.
+
+```sh
+node forkfile.mjs capture sim.wasm monday.json --reuse solver.prep -o monday.fork
+node forkfile.mjs capture sim.wasm tuesday.json --reuse solver.prep -o tuesday.fork
+```
+
+Use a new build name when the executable or preparation settings change. Reuse pins the original transformation even if you install a different optimizer. Omit the option for a clean build. Forkfile refuses damaged or mismatched builds and never replaces an existing file. Keep the build in a trusted private directory on a filesystem that supports hard links.
+
+Send only the resulting `.fork` to a collaborator with the reader. You can discard the build without affecting any checkpoint. [Try two different seeds](examples/README.md#reuse-the-solver-with-another-seed) with the hopper.
 
 ## What travels
 
