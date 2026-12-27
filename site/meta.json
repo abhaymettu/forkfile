@@ -19,7 +19,7 @@
   "site": {
     "eyebrow": "Simulation · WebAssembly · MIT",
     "group": "engineering",
-    "field": "engineering",
+    "field": "ml",
     "home": "reports",
     "card": "Open a running simulation offline at the moment you get to choose.",
     "blurb": "Forkfile lets you send a simulation at an unanswered question. I measured how quickly a colleague could try eight answers on another machine and how much time they could save by keeping the program running between requests."
