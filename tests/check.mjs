@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { gzipSync, gunzipSync } from 'node:zlib'
+import { brotliCompressSync, gzipSync, gunzipSync } from 'node:zlib'
 import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
@@ -315,6 +315,35 @@ function historyLimit(build) {
   log.write('XY', 8)
   assert.deepEqual(bytes.subarray(0,log.length), log)
   assert.ok(bytes.subarray(log.length).every(b => b === 0))
+  // Give an untouched interior block a valid digest but the wrong expanded
+  // length. The completed run must fail before creating any output.
+  const end = 45 + filled.readUInt32LE(41)
+  const record = JSON.parse(gunzipSync(filled.subarray(45, end)))
+  const blocks = record.entries[0][1].blocks
+  const start = end + blocks[0][1], after = start + blocks[1][1]
+  const short = brotliCompressSync(Buffer.alloc(1234))
+  blocks[1] = [1, short.length]
+  const meta = gzipSync(JSON.stringify(record))
+  const broken = Buffer.concat([filled.subarray(0,45), meta, filled.subarray(end,start), short, filled.subarray(after)])
+  broken.writeUInt32LE(meta.length,41)
+  createHash('sha256').update(broken.subarray(41)).digest().copy(broken,9)
+  write('short.fork', broken)
+  assert.throws(() => unpack(broken), /Incorrect history block length/)
+  assert.match(fails('resume','short.fork','exact','-o','short'), /Incorrect history block length/)
+  assert.ok(!fs.existsSync(path('short')))
+
+  // A failed large write must reach the CLI before it publishes a report.
+  write('failed-write.mjs', `
+    import fs from 'node:fs'
+    import {syncBuiltinESMExports} from 'node:module'
+    fs.writeFile = (path, data, options, done) => setImmediate(done, Error('Output full'))
+    syncBuiltinESMExports()
+  `)
+  const error = command(process.execPath,
+    ['--import','./failed-write.mjs',cli,'resume','filled.fork','exact','-o','failed'], 1)
+  assert.match(error.stderr, /Output full/)
+  assert.ok(!fs.existsSync(path('failed/report.json')))
+  assert.equal(error.stdout, '')
   assert.deepEqual(original, read('limit.fork'))
   assert.deepEqual(filled, read('filled.fork'))
   console.log('Truncate, zero fill, independent cursors, vectored writes, exact limit and one extra byte passed')
@@ -346,6 +375,18 @@ function revisions(build) {
   entries.splice(1, 0, ['tiny','YQ=='])
   const mixed = pack({bytes: Buffer.from(code,'base64')}, {...snapshot,entries})
   assert.deepEqual(unpack(mixed).entries, entries)
+  // Finish with a single host worker. The guest modifies the journal while
+  // the sibling files retain their partial words, lengths and content hashes.
+  write('siblings.fork', pack({bytes: Buffer.from(code,'base64')},
+    {...snapshot, entries: [...snapshot.entries, ...entries]}))
+  command(process.execPath, [cli,'resume','siblings.fork','--stdin','-o','siblings'], 0,
+    'N\nS\nN\nN\n', {PATH: path('absent'), UV_THREADPOOL_SIZE: '1'})
+  const report = json('siblings/report.json')
+  for (const [name, encoded] of entries) {
+    const bytes = Buffer.from(encoded, 'base64')
+    assert.deepEqual(read('siblings/files/'+name), bytes)
+    assert.equal(report.files[name], createHash('sha256').update(bytes).digest('hex'))
+  }
 
   // A damaged frame is covered by the outer digest even if the solver
   // would only append and never read the affected bytes.
@@ -399,6 +440,10 @@ function revisions(build) {
     assert.equal(json('revisions/'+name+'/report.json').rng, json(name+'-direct/report.json').rng)
   }
   assert.notDeepEqual(read('revisions/north/files/journal'), read('revisions/south/files/journal'))
+  for (const name of ['files/journal','stdout','stderr']) {
+    assert.deepEqual(read('siblings/'+name), read('revisions/north/'+name))
+  }
+  assert.equal(report.rng, json('revisions/north/report.json').rng)
   assert.deepEqual(original, read('rev-0'))
   assert.deepEqual(last, read('rev-3'))
   console.log('History framing, cross-block edits, truncate and regrow, append, large streams and branches passed')

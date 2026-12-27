@@ -82,7 +82,7 @@ Use `relay` for **one** answer followed by another question. Use `resume` to fin
 
 **How much history fits?** The [eight-interval heat model](examples/README.md#eight-heater-decisions-with-a-long-history) records 256 temperatures per second in one open file. Every handoff keeps every reading. The final log leaves just 4,096 bytes for all other files and both output streams under the 16 MiB limit. Compression does not raise the limit. For inexpensive models with long logs, sending the inputs and rerunning can be faster and smaller.
 
-When a file or stream reaches 256 KiB, the reader can pass on blocks that have not changed without decompressing them. It still checks the whole file and writes a complete new one. Finishing expands and exports the entire history. **Use this reader for large checkpoints.** It opens [both formats](FORMAT.md#envelope). Older readers only open v1.
+When a file or stream reaches 256 KiB, the reader can pass on blocks that have not changed without decompressing them. It still checks the whole file and writes a complete new one. Finishing expands and exports the entire history. The reader can decode several blocks together once the simulation has stopped. It waits for every file and both streams before reporting success. **Use this reader for large checkpoints.** It opens [both formats](FORMAT.md#envelope). Older readers only open v1.
 
 ## Capture an existing program
 

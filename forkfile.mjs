@@ -4,7 +4,8 @@ import * as fs from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { gzipSync, gunzipSync, brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib'
+import { promisify } from 'node:util'
+import { gzipSync, gunzipSync, brotliCompressSync, brotliDecompress, brotliDecompressSync, constants } from 'node:zlib'
 import { pathToFileURL } from 'node:url'
 
 const MiB = 1024 ** 2
@@ -268,28 +269,35 @@ const FAST = {params: {[constants.BROTLI_PARAM_QUALITY]: 1}}
 
 // Group bytes at the same offset in consecutive four-byte words. Only
 // choose this filter where it helps. No alignment or endianness assumed.
-function shuffle(src, dst, inverse) {
-  const n = Math.floor(src.length / 4)
+function shuffle(src) {
+  const n = src.length >>> 2
+  const dst = Buffer.alloc(src.length)
   for (let i = 0, j = 0; i < n; i++, j += 4) {
-    if (inverse) {
-      dst[j] = src[i]
-      dst[j+1] = src[n+i]
-      dst[j+2] = src[2*n+i]
-      dst[j+3] = src[3*n+i]
-    } else {
-      dst[i] = src[j]
-      dst[n+i] = src[j+1]
-      dst[2*n+i] = src[j+2]
-      dst[3*n+i] = src[j+3]
-    }
+    dst[i] = src[j]
+    dst[n+i] = src[j+1]
+    dst[2*n+i] = src[j+2]
+    dst[3*n+i] = src[j+3]
   }
   src.copy(dst, 4*n, 4*n)
   return dst
 }
 
+function unshuffle(src, dst) {
+  const n = src.length >>> 2
+  const words = new DataView(dst.buffer, dst.byteOffset, dst.length)
+  // Put four lanes back with one store, including on big-endian hosts.
+  for (let i = 0; i < n; i++) {
+    const word = src[i] | (src[n+i] << 8) | (src[2*n+i] << 16) | (src[3*n+i] << 24)
+    words.setUint32(4*i, word, true)
+  }
+  src.copy(dst, 4*n, 4*n)
+}
+
+const decompress = promisify(brotliDecompress)
+
 function frame(src) {
   const direct = brotliCompressSync(src, FAST)
-  const grouped = brotliCompressSync(shuffle(src, Buffer.alloc(src.length), false), FAST)
+  const grouped = brotliCompressSync(shuffle(src), FAST)
   if (src.length <= Math.min(direct.length, grouped.length)) return [0, src]
   return direct.length <= grouped.length ? [1, direct] : [2, grouped]
 }
@@ -303,23 +311,27 @@ class VirtualFile {
     this.frames = input.frames?.slice() ?? []
     this.loaded = []
   }
+  load(i, parallel = false) {
+    const [mode, bytes] = this.frames[i]
+    const dst = this.storage.subarray(i*BLOCK, Math.min(this.length, (i+1)*BLOCK))
+    const install = raw => {
+      check(raw.length === dst.length, 'Incorrect history block length')
+      if (mode === 2) unshuffle(raw, dst)
+      else raw.copy(dst)
+      this.loaded[i] = true
+    }
+    if (!mode) return install(bytes)
+    const limits = {maxOutputLength: dst.length, chunkSize: Math.max(64, dst.length+1)}
+    if (parallel) return decompress(bytes, limits).then(install)
+    install(brotliDecompressSync(bytes, limits))
+  }
   // A read can keep the compressed copy. A write must retire it even
   // when the same block was read earlier by another descriptor.
   range(start, end, writing = false) {
     for (let i = Math.floor(start / BLOCK); i < this.frames.length && i*BLOCK < end; i++) {
       const entry = this.frames[i]
       if (!entry) continue
-      if (!this.loaded[i]) {
-        const [mode, bytes] = entry
-        const dst = this.storage.subarray(i*BLOCK, Math.min(this.length, (i+1)*BLOCK))
-        const raw = mode ? brotliDecompressSync(bytes, {
-          maxOutputLength: dst.length, chunkSize: Math.max(64, dst.length+1)
-        }) : bytes
-        check(raw.length === dst.length, 'Incorrect history block length')
-        if (mode === 2) shuffle(raw, dst, true)
-        else raw.copy(dst)
-        this.loaded[i] = true
-      }
+      if (!this.loaded[i]) this.load(i)
       if (writing) this.frames[i] = null
     }
     return this.storage.subarray(start, end)
@@ -647,7 +659,7 @@ const EXIT = Symbol('WASI exit')
 const HEADER = 8
 const BASE = HEADER + 8
 
-export function execute(program, {spec, entries, state, saved}, choice, {relay = false, framed = false} = {}) {
+function runGuest(program, {spec, entries, state, saved}, choice, {relay = false, framed = false} = {}) {
   const {compiled, keys} = program
   if (relay) check(saved && choice !== undefined && spec.input === 'lines',
     'Relay needs a checkpoint captured with input "lines". Use resume for a one-shot case')
@@ -732,11 +744,43 @@ export function execute(program, {spec, entries, state, saved}, choice, {relay =
   }
   if (spec.input === 'lines') check(world.offset === world.inputBase + world.choice.length,
     'The program finished with unused input. Supply only the remaining answers')
-  // A completed branch always exports the entire history.
+  return {world, before, ended, guestMs: ended - (resumed ?? started), rewindMs: resumed && resumed - started}
+}
+
+function complete({world, before, ended, guestMs, rewindMs}) {
   for (const [name, file] of world.files) world.files.set(name, file.bytes())
   world.streams = world.streams.map(file => file && file.bytes())
-  return {world, continued: world.streams[1].subarray(before), historyMs: elapsed(ended), guestMs: ended - (resumed ?? started),
-    rewindMs: resumed && resumed - started}
+  return {world, continued: world.streams[1].subarray(before), historyMs: elapsed(ended), guestMs, rewindMs}
+}
+
+// Keep the synchronous API for callers and the capture and relay paths.
+export function execute(program, record, choice, options = {}) {
+  const branch = runGuest(program, record, choice, options)
+  return branch.captured ? branch : complete(branch)
+}
+
+async function resume(program, record, choice) {
+  const branch = runGuest(program, record, choice)
+  const {files, streams} = branch.world
+  // Only now is it known which blocks survived edits, truncation and
+  // unlink. Let Node inflate independent blocks while we restore others.
+  const pending = []
+  for (const file of [...files.values(), ...streams.slice(1)]) {
+    file.frames.forEach((entry, i) => {
+      if (entry?.[0] && !file.loaded[i]) pending.push([file, i])
+    })
+  }
+  async function drain() {
+    while (pending.length) {
+      const [file, i] = pending.pop()
+      await file.load(i, true)
+    }
+  }
+  // Small tails cost less to decode inline. Bound outstanding work across
+  // all files and both streams, regardless of Node's thread pool size.
+  const width = 4
+  if (pending.length >= 2 * width) await Promise.all(Array.from({length: width}, drain))
+  return complete(branch)
 }
 
 const MAGIC = Buffer.from('FORKFILE')
@@ -833,24 +877,40 @@ function inspect(record, codeBytes = Buffer.byteLength(record.code, 'base64')) {
   ].join('\n')))
 }
 
+const exclusive = {flag: 'wx', mode: 0o600}
+const writeFile = promisify(fs.writeFile)
+
 function writeNew(path, data) {
-  fs.writeFileSync(path, data, {flag: 'wx', mode: 0o600})
+  fs.writeFileSync(path, data, exclusive)
 }
-function result(dir, {world, continued, guestMs, rewindMs, historyMs}, meta, print = true) {
+async function result(dir, {world, continued, guestMs, rewindMs, historyMs}, meta, print = true) {
   fs.mkdirSync(dir, {mode: 0o700})
   fs.mkdirSync(join(dir, 'files'), {mode: 0o700})
-  for (const [name, data] of world.files) writeNew(join(dir, 'files', filename(name)), data)
+  const hashes = new Map()
+  for (const [name, data] of world.files) {
+    const path = join(dir, 'files', filename(name))
+    // Hash the same immutable bytes while the large write is in flight.
+    if (data.length >= 4*BLOCK) {
+      const writing = writeFile(path, data, exclusive)
+      hashes.set(name, hash(data))
+      await writing
+    } else {
+      writeNew(path, data)
+      hashes.set(name, hash(data))
+    }
+  }
   writeNew(join(dir, 'stdout'), world.streams[1])
   writeNew(join(dir, 'stderr'), world.streams[2])
   const report = {...meta, guestMs, rewindMs, historyMs, hostCalls: world.calls,
     stdoutBefore: world.streams[1].length - continued.length,
     stdoutAfter: continued.length, rng: world.rng, ticks: world.ticks,
-    files: Object.fromEntries([...world.files].map(([name, bytes]) => [name, hash(bytes)]))}
+    files: Object.fromEntries(hashes)}
   writeNew(join(dir, 'report.json'), JSON.stringify(report, null, 2) + '\n')
   if (print) console.log(visible(`${world.spec.title}  ·  ${meta.choice}\n${continued.toString().trimEnd()}\n\nSaved in ${dir}`))
+  return hashes
 }
 
-function compare(dir, program, record, source) {
+async function compare(dir, program, record, source) {
   // Share only the compiled code. Create a new instance and host per branch.
   const names = Object.keys(record.spec.choices)
   for (const name of names) filename(name)
@@ -860,13 +920,12 @@ function compare(dir, program, record, source) {
   const digests = []
   for (const choice of names) {
     const started = performance.now()
-    const branch = execute(program, record, choice)
+    const branch = await resume(program, record, choice)
     if (!digests.length) fs.mkdirSync(dir, {mode: 0o700})
     const report = {mode: 'resume', choice, source, elapsedMs: elapsed(started)}
-    result(join(dir, choice), branch, report, false)
+    digests.push(await result(join(dir, choice), branch, report, false))
     const lines = branch.continued.toString().trimEnd().split('\n')
     console.log(visible('\n' + choice + '  →  ' + lines.slice(-2).join('\n    ')))
-    digests.push(new Map([...branch.world.files].map(([name, bytes]) => [name, hash(bytes)])))
   }
   const files = new Set(digests.flatMap(d => [...d.keys()]))
   const changed = [...files].filter(key => new Set(digests.map(d => d.get(key))).size > 1)
@@ -890,7 +949,7 @@ Inspect only reads data. Other commands execute trusted WebAssembly.
 Capture needs Binaryen wasm-opt on the first build. All commands work offline.
 --reuse creates or checks a private build file. Each capture starts a new simulation.`
 
-function main([cmd, ...args]) {
+async function main([cmd, ...args]) {
   if (!cmd || ['-h','--help','help'].includes(cmd)) return console.log(usage)
   const path = args[0]
   if (cmd === 'inspect' && args.length === 1) return inspect(readRecord(read(path, 181 * MiB)))
@@ -925,8 +984,9 @@ function main([cmd, ...args]) {
       console.log(visible(`Saved ${dest}  ·  ${next.length} B\nRewind ${rewindMs.toFixed(3)} ms   Advance ${warmupMs.toFixed(3)} ms   Capture ${captureMs} ms   Compress and write ${stored} ms   Host calls ${calls}`))
       return
     }
-    const branch = execute(program, record, args[1])
-    return result(dest, branch, {mode: cmd, choice: args[1], source: hash(bytes), elapsedMs: elapsed(start)})
+    const finishing = resume(program, record, args[1])
+    const source = hash(bytes)
+    return result(dest, await finishing, {mode: cmd, choice: args[1], source, elapsedMs: elapsed(start)})
   }
   const raw = read(path, MAX_CODE)
   const config = loadCase(args[1])
@@ -950,9 +1010,8 @@ function main([cmd, ...args]) {
 // The entry path can be a symlink (including /tmp on macOS).
 if (import.meta.main ?? (process.argv[1] && fs.existsSync(process.argv[1]) &&
     pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url)) {
-  try { main(process.argv.slice(2)) }
-  catch (error) {
+  main(process.argv.slice(2)).catch(error => {
     console.error(visible(`Forkfile · ${error.message}`))
     process.exitCode = 1
-  }
+  })
 }
