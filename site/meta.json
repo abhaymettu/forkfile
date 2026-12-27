@@ -5,9 +5,16 @@
   "gist": "I wanted to send someone a simulation while it was waiting for an answer. Forkfile lets them open it offline and try their own answers from the same moment.",
   "summary": "Send a running simulation to a colleague who can try different decisions without repeating the warmup.",
   "repo": "https://github.com/abhaymettu/forkfile",
-  "hero_image": {"light": "docs/hero.svg", "alt": "Tank 2 starts at 119.9320 ft at midnight. By 03:00 it reaches 127.99 ft with the pump running, 111.91 ft on automatic control and 105.84 ft with the pump off."},
+  "hero_image": {
+    "light": "docs/hero-small.svg",
+    "alt": "Tank 2 starts at 119.9320 ft at midnight. By 03:00 it reaches 127.99 ft with the pump running, 111.91 ft on automatic control and 105.84 ft with the pump off."
+  },
   "headline_numbers": [
-    {"label": "hydraulic solves before the pump decision", "value": "4059", "command": "node forkfile.mjs inspect examples/pump.fork"}
+    {
+      "label": "hydraulic solves before the pump decision",
+      "value": "4059",
+      "command": "node forkfile.mjs inspect examples/pump.fork"
+    }
   ],
   "site": {
     "eyebrow": "Simulation · WebAssembly · MIT",
@@ -15,6 +22,6 @@
     "field": "engineering",
     "home": "reports",
     "card": "Open a running simulation offline at the moment you get to choose.",
-    "blurb": "Forkfile lets you send a simulation at an unanswered question. I tried sending it to a fresh session each time and to a collaborator who could keep the program running. What they kept changed which method was faster."
+    "blurb": "Forkfile lets you send a simulation at an unanswered question. I measured how quickly a colleague could try eight answers on another machine and how much time they could save by keeping the program running between requests."
   }
 }

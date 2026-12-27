@@ -4,4 +4,4 @@ I timed the handoff with an orbital survey. A Mac tried eight choices per delive
 
 A returning collaborator could keep the program and its workers running. The next instructions took a median of five bytes. Counting retries, replay won by 0.944 seconds. Replay also won every time I tried a heater simulation with a long temperature log.
 
-[Try the pump](README.md#quickstart) with Node.js 22 or newer. Only run files you trust.
+[Try the pump](../README.md#quickstart) with Node.js 22 or newer. Only run files you trust.

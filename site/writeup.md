@@ -2,7 +2,7 @@
 
 At midnight in a water network simulation, the tank is at 119.9320 feet. I want to know whether to leave the pump on for the next three hours. I can send you a chart of what happened when I tried it. What would I have to send for you to try a speed I never thought of?
 
-I built Forkfile to put that moment in a file. In the [pump example](examples/README.md), EPANET has already spent 14 simulated days on automatic control and solved the network 4,059 times. You can open the file on another machine, disconnect and take it from midnight.
+I built Forkfile to put that moment in a file. In the [pump example](../examples/README.md), EPANET has already spent 14 simulated days on automatic control and solved the network 4,059 times. You can open the file on another machine, disconnect and take it from midnight.
 
 ## The open file matters
 
@@ -28,10 +28,10 @@ One sequence never caught up. The other two pulled ahead on deliveries eleven an
 
 I tried a simulated heater with a long temperature log. The checkpoint took about 8.79 MB per delivery. Even a returning recipient needed the whole thing each time. Replay won at every measured point through four deliveries.
 
-The [timings and calculation](docs/timing.md) cover both models, all three sequences and the interrupted attempts. These are measurements on one link. A simulator with its own restart facility gives you another option worth timing.
+The [timings and calculation](../docs/timing.md) cover both models, all three sequences and the interrupted attempts. These are measurements on one link. A simulator with its own restart facility gives you another option worth timing.
 
 ## Try a different pump speed
 
-[Run the pump example](README.md#quickstart) with Node.js 22 or newer. Give it a speed of 0.953, change it to 1.025 and go back to 0.953. The two runs at the same speed produce identical logs. If you have more than one question, you can [answer the first and pass the next along](GUIDE.md#pass-on-the-next-question).
+[Run the pump example](../README.md#quickstart) with Node.js 22 or newer. Give it a speed of 0.953, change it to 1.025 and go back to 0.953. The two runs at the same speed produce identical logs. If you have more than one question, you can [answer the first and pass the next along](../GUIDE.md#pass-on-the-next-question).
 
-Forkfile handles a [subset of WASI](FORMAT.md). A checkpoint contains executable code and can carry old inputs in memory. Use trusted programs and data you can share.
+Forkfile handles a [subset of WASI](../FORMAT.md). A checkpoint contains executable code and can carry old inputs in memory. Use trusted programs and data you can share.

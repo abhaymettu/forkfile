@@ -2,7 +2,7 @@
 
 On one Linux-to-Mac connection, preparing a survey once paid for itself by the sixth fresh delivery in all three trials. A returning recipient could keep a copy of the program running. For that person the result was close enough to change sign with retries. For a heater simulation with a long output log, replay won every time.
 
-Run `node docs/timing.mjs` from the repository root to recompute these figures from [96 paired observations](times.csv). This summarizes recorded times. It does not repeat the transfers. The survey and heater are separate experiments from the three examples in this repository. Their executables and the two-machine test harness are outside this distribution.
+Run `node docs/timing.mjs` from the repository root to recompute these figures from [96 paired observations](times.csv). This summarizes recorded times. It does not repeat the transfers. The survey and heater are separate experiments from the three bundled checkpoints. The timed heater takes 32 substeps per second. The [source example](../examples/strip/main.c) takes one. Their executables and the two-machine test harness are outside this distribution.
 
 ## Time through the last delivery
 
