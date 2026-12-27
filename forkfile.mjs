@@ -207,7 +207,7 @@ function profile(bytes, expose = false) {
 // The sender can pin the result of this exact transformation. Change the
 // revision for incompatible changes outside Binaryen (e.g. global exports).
 const recipe = {
-  revision: 1, tool: 'wasm-opt', cores: '1',
+  revision: 1, tool: 'wasm-opt', cores: String(Math.min(4, availableParallelism())),
   args: ['-', '--asyncify', '-O1', '--pass-arg=asyncify-imports@wasi_snapshot_preview1.fd_read', '-o', '-']
 }
 
@@ -233,15 +233,16 @@ function preparedProgram(bytes) {
   return program
 }
 
-// Only transformed Wasm crosses captures. A hit pins the previous build,
-// even on a machine with a different (or absent) optimizer.
+// --reuse pins only the transformation. --warm also pins the simulation
+// before any answer. Neither private file travels with a checkpoint.
 const BUILD = Buffer.from('FORKPRE\x01')
+const WARM = Buffer.from('FORKRUN\x01')
 const digest = data => Buffer.from(hash(data), 'hex')
 
 // A hard link publishes only complete bytes, without replacing a concurrent
 // writer. Concurrent captures of the exact same build may both succeed.
-function publishBuild(path, payload) {
-  const data = Buffer.concat([BUILD, digest(payload), payload])
+function publishBuild(path, magic, payload) {
+  const data = Buffer.concat([magic, digest(payload), payload])
   const dir = fs.mkdtempSync(join(dirname(path), '.forkfile-'))
   const temp = join(dir, 'build')
   try {
@@ -252,23 +253,47 @@ function publishBuild(path, payload) {
   } finally { fs.rmSync(dir, {recursive: true, force: true}) }
 }
 
-function reusable(raw, path, dest) {
+// A new host contract needs a new revision. Include even inputs that the
+// guest overwrites or removes before the first read. Exclude UI text and
+// answers, which the guest cannot observe until after the saved point.
+function initialInputs({spec: {input, args, seed}, entries}) {
+  const files = entries.map(([name, data]) => [name, hash(data)])
+  return digest(JSON.stringify({host: 1, input, args, seed, files}))
+}
+
+function reusable(raw, path, dest, warm) {
+  const flag = warm ? '--warm' : '--reuse'
+  const magic = warm ? WARM : BUILD
   const canonical = p => join(fs.realpathSync(dirname(p)), basename(p)).toLowerCase()
-  check(canonical(path) !== canonical(dest), 'Choose separate paths for --reuse and the checkpoint')
+  check(canonical(path) !== canonical(dest), `Choose separate paths for ${flag} and the checkpoint`)
   const source = digest(raw)
-  const options = digest(JSON.stringify(recipe))
+  const settings = cores => digest(JSON.stringify({...recipe, cores}))
   if (!fs.lstatSync(path, {throwIfNoEntry: false})) {
     const program = prepare(raw)
-    return {program, publish: () => publishBuild(path, Buffer.concat([source, options, program.bytes]))}
+    const fields = [source, settings(recipe.cores)]
+    let origin, firstBytes
+    if (warm) {
+      const {spec, entries} = warm
+      const first = execute(program, {spec: {...spec, prefix: ''}, entries}, undefined, {framed: true})
+      origin = first.captured
+      firstBytes = pack(program, origin)
+      fields.push(initialInputs(warm), firstBytes)
+    } else fields.push(program.bytes)
+    return {program, origin, firstBytes, publish: () => publishBuild(path, magic, Buffer.concat(fields))}
   }
-  const data = read(path, MAX_CODE + BUILD.length + 96)
-  const payload = data.subarray(BUILD.length + 32)
-  const hint = 'Choose a new --reuse file or omit --reuse'
-  check(data.subarray(0, BUILD.length).equals(BUILD) && payload.length > 64 &&
-    data.subarray(BUILD.length, BUILD.length + 32).equals(digest(payload)), 'Damaged prepared file. ' + hint)
+  const data = read(path, warm ? 181 * MiB : MAX_CODE + 104)
+  const payload = data.subarray(magic.length + 32)
+  const hint = `Choose a new ${flag} file or omit ${flag}`
+  check(data.subarray(0, magic.length).equals(magic) && payload.length > (warm ? 96 : 64) &&
+    data.subarray(magic.length, magic.length + 32).equals(digest(payload)), 'Damaged prepared file. ' + hint)
   check(payload.subarray(0, 32).equals(source), 'Different Wasm executable. ' + hint)
-  check(payload.subarray(32, 64).equals(options), 'Preparation settings changed. ' + hint)
-  return {program: preparedProgram(payload.subarray(64))}
+  // A different CPU allowance does not invalidate an existing pinned build.
+  check(['1','2','3','4'].some(n => payload.subarray(32, 64).equals(settings(n))), 'Preparation settings changed. ' + hint)
+  if (!warm) return {program: preparedProgram(payload.subarray(64))}
+  check(payload.subarray(64, 96).equals(initialInputs(warm)), 'Different starting inputs or host. ' + hint)
+  const {code, ...origin} = readRecord(payload.subarray(96))
+  check(origin.state.offset === 0 && !origin.state.lines && origin.spec.prefix === '', 'Expected a start before the first answer')
+  return {program: preparedProgram(decode(code)), origin}
 }
 
 // A large virtual file travels as independent blocks. Keep the original
@@ -396,7 +421,7 @@ class World {
     this.prefix = Buffer.from(spec.prefix)
     this.choice = null
     this.offset = state?.offset ?? 0
-    this.inputBase = state?.offset ?? this.prefix.length
+    this.inputBase = this.prefix.length || this.offset
     this.lineEnd = this.offset
     this.lines = state?.lines ?? 0
     this.rng = state?.rng ?? spec.seed
@@ -704,12 +729,17 @@ function runGuest(program, {spec, entries, state, saved}, choice, {relay = false
   }
 
   if (saved) {
-    check(choice !== undefined && Number.isSafeInteger(state.offset) && state.offset >= 0 && !world.prefix.length, 'Invalid resume input')
+    // Only a pre-input start can consume a new prefix during capture.
+    check(Number.isSafeInteger(state.offset) && state.offset >= 0 && (choice === undefined
+      ? state.offset === 0 && world.prefix.length : !world.prefix.length), 'Invalid resume input')
     const memory = restoreBytes(saved.memory)
     check(memory.length % PAGE === 0 && memory.length <= MAX_PAGES * PAGE, 'Invalid saved memory')
     e.memory.grow((memory.length - world.mem.length) / PAGE)
     check(keys.length === saved.globals.length, 'Missing global state')
-    keys.forEach(({name, wide}, i) => { e[name].value = wide ? BigInt(saved.globals[i]) : Number(saved.globals[i]) })
+    const restoreGlobals = () => keys.forEach(({name, wide}, i) => {
+      e[name].value = wide ? BigInt(saved.globals[i]) : Number(saved.globals[i])
+    })
+    restoreGlobals()
     const stack = restoreBytes(saved.stack)
     const mem = world.mem
     check(stack.length && stack.length + BASE <= mem.length, 'Invalid stack size')
@@ -722,6 +752,9 @@ function runGuest(program, {spec, entries, state, saved}, choice, {relay = false
       check(e.asyncify_get_state() === 2 && world.mem.readUInt32LE(HEADER) === BASE &&
         args.every((x, i) => x === saved.readArgs[i]), 'Rewind missed the saved stdin read')
       e.asyncify_stop_rewind()
+      // Asyncify leaves its temporary stack address in a mutable global.
+      // Restore the exact pre-read image, including that scratch state.
+      restoreGlobals()
       memory.copy(world.mem, 0, 0, BASE + stack.length)
       world.rewinding = false
       resumed = performance.now()
@@ -814,8 +847,8 @@ function mapHistory(record, convert) {
 export function pack(program, captured) {
   const parts = []
   const record = mapHistory(captured, data => {
-    if (data instanceof VirtualFile) return data.store(parts)
-    return Buffer.byteLength(data, 'base64') < BLOCK ? data : new VirtualFile(data).store(parts)
+    if (typeof data === 'string' && Buffer.byteLength(data, 'base64') < BLOCK) return data
+    return (data instanceof VirtualFile ? data : new VirtualFile(data)).store(parts)
   })
   const meta = gzipSync(JSON.stringify({code: encode(program.bytes), ...record}), {level: 6})
   const version = parts.length ? 2 : 1
@@ -1082,7 +1115,7 @@ const usage = `Forkfile  ·  share a decision inside a running simulation
   node forkfile.mjs compare FILE.fork [--jobs N] --inputs FILE... -o NEW_DIRECTORY
 
 For senders
-  node forkfile.mjs capture COMMAND.wasm CASE.json [--reuse BUILD] -o FILE.fork
+  node forkfile.mjs capture COMMAND.wasm CASE.json [--reuse BUILD | --warm START] -o FILE.fork
   node forkfile.mjs run COMMAND.wasm CASE.json CHOICE -o NEW_DIRECTORY
 
 Use --stdin in place of CHOICE to pipe a new decision.
@@ -1091,17 +1124,20 @@ Outputs are numbered from 1. Use 1 to 4 jobs (default 1, limited by available CP
 Relay takes one complete line in a case with input "lines". Resume runs to the end.
 Inspect only reads data. Other commands execute trusted WebAssembly.
 Capture needs Binaryen wasm-opt on the first build. All commands work offline.
---reuse creates or checks a private build file. Each capture starts a new simulation.`
+--reuse saves only the build. Each capture starts a new simulation.
+--warm saves the run before the first answer. Each capture applies the current prefix.
+Use a private path. The first capture creates it and later captures verify it.`
 
 async function main([cmd, ...args]) {
   if (!cmd || ['-h','--help','help'].includes(cmd)) return console.log(usage)
   const path = args[0]
   if (cmd === 'inspect' && args.length === 1) return inspect(readRecord(read(path, 181 * MiB)))
-  let build
+  let build, flag
   if (cmd === 'capture' && args.length === 6) {
-    const index = args[2] === '--reuse' ? 2 : 4
-    check(args[index] === '--reuse' && args[index+1], usage)
+    const index = args[2] === '-o' ? 4 : 2
+    flag = args[index]
     build = args.splice(index, 2)[1]
+    check(['--reuse', '--warm'].includes(flag) && build, usage)
   }
   const options = cmd === 'compare' && args.length > 3 ? args.splice(1, args.length-3) : null
   const expected = {resume: 4, relay: 4, compare: 3, capture: 4, run: 5}
@@ -1139,17 +1175,22 @@ async function main([cmd, ...args]) {
     const branch = execute(profile(raw), config, args[2])
     return result(dest, branch, {mode: cmd, choice: args[2], source: hash(raw), elapsedMs: elapsed(start)})
   }
-  const {program, publish} = build ? reusable(raw, build, dest) : {program: prepare(raw)}
+  const {program, origin, firstBytes, publish} = build
+    ? reusable(raw, build, dest, flag === '--warm' && config)
+    : {program: prepare(raw)}
   const prepared = elapsed(start)
-  const {captured, warmupMs, captureMs} = execute(program, config, undefined, {framed: true})
+  const input = origin ? {...origin, spec: config.spec} : config
+  const {captured, warmupMs, captureMs} = origin && !config.spec.prefix
+    ? {captured: input, warmupMs: 0, captureMs: 0}
+    : execute(program, input, undefined, {framed: true})
   const t = performance.now()
-  const bytes = pack(program, captured)
+  const bytes = firstBytes && !config.spec.prefix ? firstBytes : pack(program, captured)
   if (publish) publish()
   writeNew(dest, bytes)
   const stored = elapsed(t)
-  if (build) console.log(visible(`${publish ? 'Prepared' : 'Reused'} ${build}  ·  fresh simulation`))
+  if (build) console.log(visible(`${publish ? 'Prepared' : 'Reused'} ${build}  ·  ${origin ? 'before the first answer' : 'fresh simulation'}`))
   inspect(captured, program.bytes.length)
-  console.log(visible(`Saved ${dest}  ·  ${bytes.length} B\nPrepare ${prepared} ms   Warmup ${warmupMs.toFixed(3)} ms   Capture ${captureMs} ms   Compress and write ${stored} ms`))
+  console.log(visible(`Saved ${dest}  ·  ${bytes.length} B\n${origin ? 'Prepare start' : 'Prepare'} ${prepared} ms   ${origin ? 'Advance' : 'Warmup'} ${warmupMs.toFixed(3)} ms   Capture ${captureMs} ms   Compress and write ${stored} ms`))
 }
 
 // The entry path can be a symlink (including /tmp on macOS).

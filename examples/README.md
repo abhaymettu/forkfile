@@ -92,6 +92,24 @@ cmp after-two/stderr continuous/stderr
 
 All three comparisons should be silent. The bundled build gives 2, 3 and 4 marbles in the trays with 3 left. The same procedure works with other adjustments made after capture. Use fresh output paths. The `hold`, `half` and `full` presets add 0, 7 and 14 units at the current question. Each line needs a terminator, including the last answer.
 
+### Skip settling when changing the earlier slides
+
+With `trays.wasm` and `continuous` from the example above, save the 1,300 settling steps before choosing any slide. Keep the starting load alongside each case, even though the model unlinks it in the virtual filesystem.
+
+```sh
+node forkfile.mjs capture trays.wasm examples/trays/case.json --warm settled.warm -o settled.fork
+mkdir slides
+cp examples/trays/load.csv slides/
+node -e 'const c = require("./examples/trays/case.json"); c.prefix = "slide=11.25\nslide=6.125\n"; require("node:fs").writeFileSync("slides/two.json", JSON.stringify(c), {flag:"wx"})'
+node forkfile.mjs capture trays.wasm slides/two.json --warm settled.warm -o last.fork
+node forkfile.mjs resume last.fork full -o after-settling
+diff -r after-settling/files continuous/files
+cmp after-settling/stdout continuous/stdout
+cmp after-settling/stderr continuous/stderr
+```
+
+Expect `Reused settled.warm`, decision 3 and three silent comparisons. Change either slide in `slides/two.json`, capture to another output name and choose a new last slide. The collaborator needs only the resulting checkpoint and reader.
+
 ## Eight heater decisions with a long history
 
 The [strip driver](strip/main.c) is a synthetic heat-diffusion exercise. This example builds from source so the multi-megabyte checkpoint stays out of the repository. At the first question the model has warmed for 8,188 seconds at 50% duty. Independent fluctuations perturb 256 cells every second. Choose a heater duty from 0 to 100 percent for each of eight intervals of 1,024 seconds. Try to maximize time between 18 and 22 °C while minimizing the sum of percentage points applied each second. The counters include warmup.

@@ -159,6 +159,23 @@ Use a new build name when the executable or preparation settings change. Reuse p
 
 Send only the resulting `.fork` to a collaborator with the reader. You can discard the build without affecting any checkpoint. [Try two different seeds](examples/README.md#reuse-the-solver-with-another-seed) with the hopper.
 
+### Same start, different earlier decisions
+
+If most of the work happens before the first answer, add **`--warm start.warm`**. The first capture builds the program and saves the simulation just before its first positive-length stdin read. Later captures rewind there and apply the current case's entire `prefix` in one run. Each stops at the next unanswered read.
+
+For a three-question simulation, start with an empty prefix. Then set `"prefix": "20\n10\n"` in a second case and capture the third question. You can change either earlier answer and make another third question without repeating the work before question one.
+
+```sh
+node forkfile.mjs capture sim.wasm first.json --warm start.warm -o first.fork
+node forkfile.mjs capture sim.wasm later.json --warm start.warm -o third.fork
+```
+
+You can also begin with a nonempty prefix. That first invocation pays for both saving the start and reaching the requested question. The CLI includes the first run in `Prepare start` and shows the subsequent simulation time as `Advance`. If you only need one capture, plain `capture` skips the extra save. If you already have the exact question, send its `.fork` directly.
+
+Forkfile checks the original program, preparation settings, virtual host revision, arguments, seed, input mode and every starting virtual filename and byte, even for files the guest deleted. It reads the current description, presets and notices each time. A mismatch stops capture. Use a fresh path for a different start or `--reuse` to share just the code across different inputs.
+
+**Keep the start private.** It includes the program, memory, open files and output from the first question. Use a trusted directory with hard links. Only the resulting `.fork` goes to the reader. [Try the three trays](examples/README.md#skip-settling-when-changing-the-earlier-slides) and compare with an uninterrupted run.
+
 ## What travels
 
 Forkfile uses Binaryen Asyncify to put the suspended Wasm frames, including live locals, into bytes. The file holds the transformed program, stack, linear memory, mutable globals, pending read, deterministic host state and virtual files. A new instance reconstructs the stack before answering the read. The sender's OS processes, native addresses and installed libraries stay behind.

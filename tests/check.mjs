@@ -70,6 +70,13 @@ function reuse(spec) {
     command(process.execPath, [script, ...args], status, undefined, noTool)
   const configure = prefix => write('case.json', JSON.stringify({...spec, prefix}))
   configure('2')
+  const warm = [...capture, '--warm', 'state.warm', '-o']
+  run(...warm, 'warm-two')
+  assert.deepEqual(read('warm-two'), read('2.fork'))
+  configure('7')
+  offline([...warm, 'warm-seven'])
+  assert.deepEqual(read('warm-seven'), read('7.fork'))
+  configure('2')
   // Simulate the process disappearing between the private write and link.
   // A retry must ignore even a complete leftover staging file.
   write('interrupt.mjs', `
@@ -139,9 +146,13 @@ function reuse(spec) {
   assert.ok(WebAssembly.validate(different))
   write('state.wasm', different)
   reject(build, /Different Wasm/)
+  assert.match(offline([...warm, 'bad.fork'], 1).stderr, /Different Wasm/)
   write('state.wasm', raw)
   write('changed.mjs', fs.readFileSync(cli, 'utf8').replace("'-O1'", "'-O2'"))
   reject(build, /Preparation settings changed/, path('changed.mjs'))
+  assert.match(offline([...warm, 'bad.fork'], 1, path('changed.mjs')).stderr, /Preparation settings changed/)
+  reject('state.warm', /Damaged prepared/)
+  assert.match(fails(...capture, '--warm', build, '-o', 'bad.fork'), /Damaged prepared/)
   assert.deepEqual(read(build), original)
   assert.match(fails(...fresh, 'first.fork'), /Already exists/)
   assert.deepEqual(read('first.fork'), read('2.fork'))
@@ -217,6 +228,61 @@ function customInputs() {
   console.log('Custom choices, repeated input, isolated outputs, invalid decisions and worker failure passed')
 }
 
+// The guest deletes ticket before its first read. Validating only the
+// files that remain at the saved point would silently reuse stale state.
+function warmStart(spec, configure) {
+  const file = 'initial.warm'
+  const capture = ['capture','relay.wasm','relay.json']
+  const start = [...capture, '--warm', file, '-o']
+  configure({prefix:'stop\n'})
+  assert.match(fails(...start, 'bad.fork'), /without a pending/)
+  assert.ok(!fs.existsSync(path(file)) && !fs.existsSync(path('bad.fork')))
+  configure({})
+  assert.match(run(...start, 'warm-start'), /Prepared initial.warm.*before the first answer/)
+  assert.deepEqual(read('warm-start'), read('nested-0'))
+  const saved = read(file)
+  fs.chmodSync(path(file), 0o400)
+  const offline = (args, status = 0) => command(process.execPath, [cli, ...args], status, undefined, {PATH:path('absent')})
+  const reject = (name, reason) => {
+    assert.match(offline([...capture,'--warm',name,'-o','bad.fork'], 1).stderr, reason)
+    assert.ok(!fs.existsSync(path('bad.fork')))
+  }
+  for (const settings of [{seed:2}, {args:['q']}, {input:undefined}, {files:{}}, {files:{other:'ticket'}}]) {
+    configure(settings)
+    reject(file, /Different starting inputs/)
+  }
+  configure({})
+  write('ticket', 'two entry')
+  reject(file, /Different starting inputs/)
+  fs.unlinkSync(path('ticket'))
+  reject(file, /ticket/)
+  write('ticket', 'one entry')
+  fs.symlinkSync(file, path('link.warm'))
+  reject('link.warm', /regular file/)
+  reject('./bad.fork', /separate paths/)
+  const damaged = Buffer.from(saved)
+  damaged[damaged.length-1] ^= 1
+  write('damaged.warm', damaged)
+  reject('damaged.warm', /Damaged prepared/)
+  reject('nested-0', /Damaged prepared/)
+  assert.match(fails('inspect', file), /Expected a Forkfile/)
+  for (const [i, prefix] of ['', 'first\r\nnext\n', randomBytes(9).toString('hex')+'\n'].entries()) {
+    configure({prefix, title:'New title', moment:'New prompt', choices:{go:'go\n', end:'stop\n'}, notices:'New notices'})
+    const name = 'from-start-'+i
+    const result = offline([...capture, '-o', name, '--warm', file])
+    assert.match(result.stdout, /Reused initial.warm/)
+    assert.match(result.stdout, /New title\nNew prompt/)
+    run(...capture, '-o', name+'-cold')
+    assert.deepEqual(read(name), read(name+'-cold'))
+    run('resume', name, 'end', '-o', name+'-branch')
+    run('run', 'relay.wasm', 'relay.json', 'end', '-o', name+'-direct')
+    compare(name+'-branch', name+'-direct')
+  }
+  assert.deepEqual(read(file), saved)
+  configure(spec)
+  console.log('Before the first answer, changed prefixes, fresh labels, removed inputs and stale starts passed')
+}
+
 function relayFixture(build) {
   build(join(root, 'tests/relay.c'), 'relay.wasm')
   const spec = {title:'Nested decisions', moment:'Continue or stop?', input:'lines',
@@ -231,6 +297,7 @@ function relayFixture(build) {
   }
   configure({})
   run(...capture)
+  warmStart(spec, configure)
   let prefix = ''
   let prior
   for (let i = 0; i <= 4; i++) {
@@ -586,7 +653,18 @@ function stripHistory() {
   piped(answers.at(-1), 'resume',current,'--stdin','-o','strip-finish')
   compare('strip-full', 'strip-finish')
   assert.equal(json('strip-finish/report.json').rng, json('strip-full/report.json').rng)
-  const extra = {...JSON.parse(fs.readFileSync(spec)), args:['extra'], prefix:answers.slice(0,-1).join('')}
+  // Exercise an origin with immutable history blocks on disk. Advance
+  // seven answers in one rewind and compare with seven separate relays.
+  const origin = ['capture','strip.wasm',spec,'--warm','strip.warm','-o']
+  run(...origin, 'origin-first')
+  assert.deepEqual(read('origin-first'), read('warm.fork'))
+  run(...origin, 'origin-repeat')
+  assert.deepEqual(read('origin-repeat'), read('warm.fork'))
+  const final = {...JSON.parse(fs.readFileSync(spec)), prefix:answers.slice(0,-1).join('')}
+  write('strip.json', JSON.stringify(final))
+  run('capture','strip.wasm','strip.json','--warm','strip.warm','-o','origin-final')
+  assert.deepEqual(read('origin-final'), read(current))
+  const extra = {...final, args:['extra']}
   write('extra.json', JSON.stringify(extra))
   run('capture','strip.wasm','extra.json','--reuse','strip.prep','-o','four-more.fork')
   assert.match(fails('resume','four-more.fork','half','-o','overflow'), /exceed 16 MiB.*4096 B requested/)
