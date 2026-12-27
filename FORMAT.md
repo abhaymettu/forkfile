@@ -48,6 +48,12 @@ Each file has one suspended point. `state.offset` counts all stdin bytes deliver
 
 The host implements argument and environment getters, clock time and resolution, random bytes, exit, preopen discovery, descriptor status, file status, reads, writes, seek, tell, append, truncate, sync, close, open and unlink of closed files. The exact allowlist is `syscalls` in [the reader](forkfile.mjs). It implements the semantics needed here, including short reads. It is a subset of WASI Preview 1. For example, no real filesystem metadata, polling, signals, symlinks, directory enumeration or inherited descriptors are available.
 
+### Growing histories
+
+The allowance is 16,777,216 logical bytes across current virtual files, stdout and stderr. Initial input files count until removed or truncated. A seek alone consumes no space. Writing past the end counts the zero-filled gap. Overwriting bytes in place leaves the total unchanged. Truncation releases logical space and any later growth sees zeros in the discarded region.
+
+The host grows backing buffers geometrically so repeated appends do not copy the whole history on every write. Only the logical bytes travel in the file. Spare capacity, base64 conversion, gzip buffers and the execution engine need additional host RAM. If a write would exceed the allowance, execution stops before accepting that write and reports the used, requested and remaining bytes. A relay never drops old rows to fit. Keeping every handoff duplicates the common history. Each recipient can continue with only the most recent file.
+
 ## Envelope
 
 | Offset | Bytes | Contents |

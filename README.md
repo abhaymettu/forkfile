@@ -80,6 +80,8 @@ printf 'slide=8.5\n' | node forkfile.mjs resume third.fork --stdin -o custom
 
 Use `relay` for **one** answer followed by another question. Use `resume` to finish, or `compare` when every named answer finishes. For a series of remaining decisions, pipe all the lines to `resume FILE.fork --stdin -o NEW_DIRECTORY`. Each handoff contains the complete running state, including earlier history. It works offline without any previous file. Keep an earlier file to change an earlier answer.
 
+**How much history fits?** The [eight-interval heat model](examples/README.md#eight-heater-decisions-with-a-long-history) records 256 temperatures per second in one open file. Every handoff keeps every reading. The final log leaves just 4,096 bytes for all other files and both output streams under the 16 MiB limit. Compression saves transfer bytes only. For inexpensive models with long logs, sending the inputs and rerunning can be faster and smaller.
+
 ## Capture an existing program
 
 Start with a trusted, single-threaded **wasm32-wasi Preview 1 command** that exports `_start` and `memory`. The sender needs Binaryen's `wasm-opt` on PATH to prepare the command. We used Binaryen 108. If your program already asks for input at the decision, you may need no code changes. For a simulation library, write a small driver that advances the model and asks the question. A typical decision looks like this.
@@ -163,4 +165,6 @@ node tests/measure.mjs pump.wasm examples/pump/case.json examples/pump.fork spee
 
 The default suite checks all three saved simulations, multiple handoffs, new decisions, divergence and return, malformed inputs, symlinks and failed writes. The build test holds distinct values in nested calls, consumes and unlinks an input before capture, then tests decisions chosen after capture. It checks the three-tray handoff against freshly built uninterrupted runs. A separate fixture creates nested questions dynamically and exercises memory growth, open file offsets, buffered writes, guest and host random state, logical time and failure cases.
 
-The measurement tests every named decision plus each optional answer after the checkpoint path. It alternates full runs and resumptions in fresh processes, comparing both streams and every file. Use whole-process `wall` for recipient latency. Internal times omit launch, output writes and shutdown. Resuming saves simulation work but adds decoding, instantiation and stack restoration. A compressed model and its inputs may be smaller, and a short native rerun may be faster. The main benefit is arriving at the same running decision with the warmup already complete.
+The build suite also checks all seven handoffs of the heat model, an exact 16 MiB output and an extra byte on each output channel.
+
+The one-shot measurement tests every named decision plus each optional answer after the checkpoint path. It alternates full runs and resumptions in fresh processes, comparing both streams and every file. Use whole-process `wall` for recipient latency. Internal times omit launch, output writes and shutdown. Resuming saves simulation work but adds decoding, instantiation and stack restoration. A compressed model and its inputs may be smaller, and a short native rerun may be faster. The main benefit is arriving at the same running decision with the warmup already complete.

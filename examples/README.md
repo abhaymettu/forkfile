@@ -92,6 +92,46 @@ cmp after-two/stderr continuous/stderr
 
 All three comparisons should be silent. The bundled build gives 2, 3 and 4 marbles in the trays with 3 left. The same procedure works with other adjustments made after capture. Use fresh output paths. The `hold`, `half` and `full` presets add 0, 7 and 14 units at the current question. Each line needs a terminator, including the last answer.
 
+## Eight heater decisions with a long history
+
+The [strip driver](strip/main.c) is a synthetic heat-diffusion exercise. This example builds from source so the multi-megabyte checkpoint stays out of the repository. At the first question the model has warmed for 8,188 seconds at 50% duty. Independent fluctuations perturb 256 cells every second. Choose a heater duty from 0 to 100 percent for each of eight intervals of 1,024 seconds. Try to maximize time between 18 and 22 °C while minimizing the sum of percentage points applied each second. The counters include warmup.
+
+```sh
+"$WASI_CC" -O2 -ffp-contract=off -Wl,--strip-all -Wl,--max-memory=134217728 examples/strip/main.c -o strip.wasm
+node forkfile.mjs capture strip.wasm examples/strip/case.json -o strip-1.fork
+n=1
+for duty in 38 62 53 45 61 37 51; do
+  printf '%s\n' "$duty" | node forkfile.mjs relay "strip-$n.fork" --stdin -o "strip-$((n+1)).fork" || break
+  n=$((n+1))
+done
+node forkfile.mjs compare strip-8.fork -o heater
+```
+
+Each interval can be handed to a different person. Give them the latest checkpoint and the reader. They can pipe any whole percentage as a single line, without leading zeros, a sign or units. The loop above is one possible route. For that route the final `off`, `half` and `full` choices give mean temperatures of 15.89, 19.83 and 23.77 °C, respectively. Check a fourth intervention against the original command.
+
+```sh
+printf '67\n' | node forkfile.mjs resume strip-8.fork --stdin -o final-heat
+printf '38\n62\n53\n45\n61\n37\n51\n67\n' | node forkfile.mjs run strip.wasm examples/strip/case.json --stdin -o all-heat
+cmp final-heat/stdout all-heat/stdout
+cmp final-heat/stderr all-heat/stderr
+cmp final-heat/files/strip.f32 all-heat/files/strip.f32
+```
+
+An optional ordinary C control runs on a little-endian machine with IEEE 754 floats. It implements the same seeded random stream locally. Use an empty directory since the program creates `strip.f32` in its working directory and refuses to replace it.
+
+```sh
+cc -O3 -std=c11 -ffp-contract=off examples/strip/main.c -o strip-native
+mkdir native-heat
+(cd native-heat && printf '38\n62\n53\n45\n61\n37\n51\n67\n' | ../strip-native > stdout 2> stderr)
+cmp native-heat/strip.f32 final-heat/files/strip.f32
+cmp native-heat/stdout final-heat/stdout
+cmp native-heat/stderr final-heat/stderr
+```
+
+**What is saved.** The explicit one-second update for each cell adds one eighth of the second spatial difference, one 2,048th of the difference from the local bath temperature, duty divided by 10,240 and an independent zero-mean kick. The strip has insulated ends. Bath temperature rises from 8 °C by 1/64 °C per cell. These coefficients describe an illustrative system. The driver writes four successive profiles at a time to a single open file. The headerless little-endian float32 log holds the temperatures at seconds 1 through 16,380 in time order, 256 values per profile. It is a measurement record. Continuing execution requires the running state in the checkpoint.
+
+**What fits.** The final file uses 16,773,120 bytes. This leaves 4,096 bytes for stdout, stderr and other files under the 16 MiB limit. The example fits with its prompts and summaries. As a deliberate failure test, add `"args": ["extra"]` to a copy of the case. This adds four seconds of warmup. The log alone would fill the entire allowance. The final write fails because the prompts have already used part of it. The previous checkpoint remains usable. A failed branch cannot provide a complete trajectory.
+
 ## Notices for linked code
 
 Keep these compiler and C library notices with the example binaries. The [wasi-libc notices](licenses/wasi-libc.txt) include musl and cloudlibc. See also [compiler-rt and the LLVM exceptions](licenses/compiler-rt.txt) and the [Apache 2.0 license](licenses/Apache-2.0.txt). Forkfile uses Binaryen as an external build tool.

@@ -279,9 +279,74 @@ function relayExample() {
   console.log('Successive independent choices, full trajectory, cursor, RNG, repeated files and invalid answers passed')
 }
 
+function historyLimit(build) {
+  build(join(root, 'tests/history.c'), 'history.wasm')
+  write('history.json', JSON.stringify({title:'History', moment:'Append?',
+    input:'lines', choices:{exact:'=\n', file:'F\n', out:'O\n', err:'E\n'}}))
+  run('capture', 'history.wasm', 'history.json', '-o', 'limit.fork')
+  const original = read('limit.fork')
+  const {state, entries} = unpack(original)
+  const log = Buffer.from('abc' + '\0'.repeat(4) + '!Q' + 'abc'.repeat(513))
+  assert.equal(Buffer.from(state.out, 'base64').toString(), 'abc'.repeat(513))
+  assert.equal(Buffer.from(state.err, 'base64').toString(), 'd'.repeat(513))
+  assert.deepEqual(entries, [['history', log.toString('base64')]])
+  assert.deepEqual(state.fds.filter(([,d]) => d.name === 'history').map(([,d]) => d.pos), [8,log.length])
+  run('relay','limit.fork','exact','-o','filled.fork')
+  const filled = read('filled.fork')
+  assert.equal(Buffer.byteLength(unpack(filled).entries[0][1], 'base64'), 16*1024*1024 - 4*513)
+  for (const extra of ['file','out','err']) {
+    assert.match(fails('resume','filled.fork',extra,'-o','over'), /16777216 B in use, 1 B requested, 0 B left/)
+    assert.ok(!fs.existsSync(path('over')))
+  }
+  run('resume','filled.fork','exact','-o','at-limit')
+  const bytes = read('at-limit/files/history')
+  assert.equal(bytes.length + read('at-limit/stdout').length + read('at-limit/stderr').length, 16*1024*1024)
+  log.write('XY', 8)
+  assert.deepEqual(bytes.subarray(0,log.length), log)
+  assert.ok(bytes.subarray(log.length).every(b => b === 0))
+  assert.deepEqual(original, read('limit.fork'))
+  assert.deepEqual(filled, read('filled.fork'))
+  console.log('Truncate, zero fill, independent cursors, vectored writes, exact limit and one extra byte passed')
+}
+
+function stripHistory() {
+  const dir = join(root, 'examples/strip')
+  const spec = join(dir, 'case.json')
+  command(process.env.WASI_CC || 'wasm32-wasi-clang', ['-O2', '-ffp-contract=off', '-Wl,--strip-all',
+    '-Wl,--max-memory=134217728', join(dir, 'main.c'), '-o', 'strip.wasm'])
+  const capture = ['capture','strip.wasm',spec,'--reuse','strip.prep','-o']
+  run(...capture, 'warm.fork')
+  const answers = [38,62,53,45,1 + randomBytes(1)[0] % 99,37,51,67].map(n => n+'\n')
+  piped(answers.join(''), 'run','strip.wasm',spec,'--stdin','-o','strip-full')
+  const data = read('strip-full/files/strip.f32')
+  assert.equal(data.length, 16380 * 1024)
+  let current = 'warm.fork'
+  for (let i = 0; i < answers.length; i++) {
+    const snapshot = unpack(read(current))
+    const size = (8188 + 1024*i) * 1024
+    assert.equal(snapshot.state.lines, i)
+    assert.equal(snapshot.state.fds.find(([,d]) => d.name === 'strip.f32')[1].pos, size)
+    assert.ok(Buffer.from(snapshot.entries[0][1], 'base64').equals(data.subarray(0,size)))
+    if (i === answers.length - 1) break
+    const next = 'interval-'+(i+2)+'.fork'
+    piped(answers[i], 'relay',current,'--stdin','-o',next)
+    current = next
+  }
+  piped(answers.at(-1), 'resume',current,'--stdin','-o','strip-finish')
+  compare('strip-full', 'strip-finish')
+  assert.equal(json('strip-finish/report.json').rng, json('strip-full/report.json').rng)
+  const extra = {...JSON.parse(fs.readFileSync(spec)), args:['extra'], prefix:answers.slice(0,-1).join('')}
+  write('extra.json', JSON.stringify(extra))
+  run('capture','strip.wasm','extra.json','--reuse','strip.prep','-o','four-more.fork')
+  assert.match(fails('resume','four-more.fork','half','-o','overflow'), /exceed 16 MiB.*4096 B requested/)
+  assert.ok(!fs.existsSync(path('overflow')))
+  console.log('Eight heater decisions, every history prefix, uninterrupted run and oversized last write passed')
+}
+
 function fixture() {
   const cc = process.env.WASI_CC || 'wasm32-wasi-clang'
   const build = (src, dest) => command(cc, ['-O2', '-Wl,--strip-all', '-Wl,--max-memory=134217728', src, '-o', dest])
+  historyLimit(build)
   relayFixture(build)
   build(join(root, 'tests/state.c'), 'state.wasm')
   write('stock', 'abcdef')
@@ -346,7 +411,10 @@ function fixture() {
 }
 
 try {
-  if (process.argv.includes('--build')) fixture()
+  if (process.argv.includes('--build')) {
+    fixture()
+    if (!process.argv.includes('--fixture-only')) stripHistory()
+  }
   if (!process.argv.includes('--fixture-only')) {
     write('pump.fork', fs.readFileSync(join(root, 'examples/pump.fork')))
     if (process.argv.includes('--build')) traysControl()

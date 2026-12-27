@@ -1,0 +1,8 @@
+{
+  "title": "Eight shifts on a cooling strip",
+  "input": "lines",
+  "moment": "Keep 256 cells between 18 and 22 C while using as little heat as possible. Pick the next heater duty as a whole percentage from 0 to 100. Each second adds another temperature profile to the open log.",
+  "choices": {"off": "0\n", "half": "50\n", "full": "100\n"},
+  "seed": 19937,
+  "notices": "Synthetic heat-diffusion exercise. Temperatures in strip.f32 are little-endian float32 in time order, 256 per second."
+}

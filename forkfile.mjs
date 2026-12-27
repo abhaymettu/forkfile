@@ -279,6 +279,9 @@ class World {
     this.ticks = state?.ticks ?? 0
     this.calls = 0
     this.files = new Map()
+    // Only views we allocated ourselves can have spare capacity. A decoded
+    // input can be a slice of a shared Node buffer pool.
+    this.capacity = new WeakMap()
     this.fds = new Map(structuredClone(state?.fds) ?? [
       [0, {type: TTY, read: true}], [1, {type: TTY, write: true}],
       [2, {type: TTY, write: true}], [3, {type: DIR}]
@@ -305,8 +308,10 @@ class World {
     }
   }
   charge(n) {
+    if (n > MAX_FILES - this.total) {
+      throw new Error(`Virtual files and streams exceed 16 MiB. ${this.total} B in use, ${n} B requested, ${MAX_FILES - this.total} B left`)
+    }
     this.total += n
-    check(this.total <= MAX_FILES, 'Virtual files and streams exceed 16 MiB')
   }
   add(name, bytes) {
     check(this.files.size < 256 && ![...this.files.keys()].some(key => key.toLowerCase() === name.toLowerCase()),
@@ -338,13 +343,27 @@ class World {
     return Array.from({length: count}, (_, i) =>
       this.span(v.readUInt32LE(i*8), v.readUInt32LE(i*8 + 4)))
   }
-  resize(name, size) {
-    const old = this.files.get(name)
+  resized(old, size) {
+    if (size === old.length) return old
     this.charge(size - old.length)
-    const b = Buffer.alloc(size)
-    old.copy(b)
-    this.files.set(name, b)
-    return b
+    // A truncated tail must never reappear after a seek or regrowth.
+    if (size < old.length) return Buffer.from(old.subarray(0, size))
+    // Grow geometrically. Only the logical prefix is readable, charged,
+    // serialized or exported. The unused tail is always zero-filled.
+    let storage = this.capacity.get(old)
+    if (!storage || size > storage.length) {
+      storage = Buffer.alloc(Math.min(MAX_FILES, Math.max(size, 2 * old.length)))
+      old.copy(storage)
+    }
+    if (size === storage.length) return storage
+    const view = storage.subarray(0, size)
+    this.capacity.set(view, storage)
+    return view
+  }
+  resize(name, size) {
+    const bytes = this.resized(this.files.get(name), size)
+    this.files.set(name, bytes)
+    return bytes
   }
   seek(fd, off, whence, result) {
     const d = this.fds.get(fd)
@@ -525,8 +544,10 @@ const syscalls = {
     const vectors = this.vectors(p, count)
     const n = vectors.reduce((n, src) => n + src.length, 0)
     if (d.type === TTY) {
-      this.charge(n)
-      this.streams[fd] = Buffer.concat([this.streams[fd], ...vectors])
+      let pos = this.streams[fd].length
+      const data = this.resized(this.streams[fd], pos + n)
+      for (const src of vectors) pos += src.copy(data, pos)
+      this.streams[fd] = data
     } else if (n) {
       let data = this.files.get(d.name)
       if (d.append) d.pos = data.length
@@ -655,7 +676,7 @@ export function unpack(bytes) {
   return record
 }
 
-function inspect(record) {
+function inspect(record, codeBytes = Buffer.byteLength(record.code, 'base64')) {
   const {spec, saved, entries, state} = record
   const length = b64 => Buffer.byteLength(b64, 'base64')
   console.log(visible([
@@ -664,7 +685,7 @@ function inspect(record) {
     '', 'Choices', ...Object.entries(spec.choices).map(([name, s]) => `  ${name}  →  ${JSON.stringify(s)}`),
     '', 'Saved at an unfinished stdin read',
     ...(spec.input === 'lines' ? [`Decision ${state.lines+1}  ·  relay one line to save the next question, resume to finish`] : []),
-    `  ${length(record.code)} B WASI code, ${length(saved.memory)} B memory, ${length(saved.stack)} B call stack, ${saved.globals.length} mutable globals`,
+    `  ${codeBytes} B WASI code, ${length(saved.memory)} B memory, ${length(saved.stack)} B call stack, ${saved.globals.length} mutable globals`,
     `  ${state.offset} B consumed on stdin, clock tick ${state.ticks}, deterministic random state`,
     ...entries.map(([name, data]) => {
       const cursors = state.fds.filter(([,d]) => d.name === name).map(([fd,d]) => `fd ${fd} at ${d.pos}`)
@@ -762,7 +783,7 @@ function main([cmd, ...args]) {
       const {captured, rewindMs, warmupMs, captureMs, calls} = execute(program, record, args[1], {relay: true})
       const next = pack(program, captured)
       writeNew(dest, next)
-      inspect(unpack(next))
+      inspect(captured, program.bytes.length)
       console.log(visible(`Saved ${dest}  ·  ${next.length} B\nRewind ${rewindMs.toFixed(3)} ms   Advance ${warmupMs.toFixed(3)} ms   Capture ${captureMs} ms   Host calls ${calls}`))
       return
     }
@@ -784,7 +805,7 @@ function main([cmd, ...args]) {
   writeNew(dest, bytes)
   const stored = elapsed(t)
   if (build) console.log(visible(`${publish ? 'Prepared' : 'Reused'} ${build}  ·  fresh simulation`))
-  inspect(unpack(bytes))
+  inspect(captured, program.bytes.length)
   console.log(visible(`Saved ${dest}  ·  ${bytes.length} B\nPrepare ${prepared} ms   Warmup ${warmupMs.toFixed(3)} ms   Capture ${captureMs} ms   Compress and write ${stored} ms`))
 }
 
