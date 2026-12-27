@@ -194,12 +194,12 @@ function customInputs() {
   fs.symlinkSync('pump.fork', path('alias'))
   assert.match(fails('compare',file,'--inputs','pump.fork','alias','-o','unused'),/regular file/)
   assert.ok(!fs.existsSync(path('unused')))
-  const failed = command(process.execPath,[...batch('--jobs','2'),'partial'],1,
+  const failed = command(process.execPath,[...batch('--jobs','2'),'partial-batch'],1,
     answer+'speed=9\n'+other+'speed=bad\n'+answer)
   assert.match(failed.stderr,/Input 2 failed.*Guest exited[^]*Input 4 failed.*Guest exited[^]*3 of 5 inputs completed/)
   assert.doesNotMatch(failed.stdout,/Saved in|Files that differ/)
-  assert.deepEqual(fs.readdirSync(path('partial')).sort(),['1','3','5'])
-  for (const [i,j] of [[1,1],[3,2],[5,3]]) compare('partial/'+i,'series/'+j)
+  assert.deepEqual(fs.readdirSync(path('partial-batch')).sort(),['1','3','5'])
+  for (const [i,j] of [[1,1],[3,2],[5,3]]) compare('partial-batch/'+i,'series/'+j)
   // A stopped worker must not be counted as a successful empty set.
   write('worker-exit.mjs', `
     import os from 'node:os'
