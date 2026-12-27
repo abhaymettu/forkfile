@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { unpack } from '../forkfile.mjs'
+
+const root = resolve(import.meta.dirname, '..')
+const temp = fs.mkdtempSync(join(tmpdir(), 'forkfile-'))
+const path = name => join(temp, name)
+const read = name => fs.readFileSync(path(name))
+const write = (name, contents) => fs.writeFileSync(path(name), contents)
+const cli = join(root, 'forkfile.mjs')
+const json = name => JSON.parse(read(name))
+
+function command(exe, args, expected = 0, input) {
+  const p = spawnSync(exe, args, {cwd: temp, encoding: 'utf8', timeout: 60000, input})
+  if (p.error) throw p.error
+  assert.equal(p.status, expected, `${exe} ${args.join(' ')}\n${p.stderr}\n${p.stdout}`)
+  return p
+}
+const run = (...args) => command(process.execPath, [cli, ...args]).stdout
+const fails = (...args) => command(process.execPath, [cli, ...args], 1).stderr
+function compare(a, b) {
+  for (const name of ['stdout', 'stderr', 'files']) {
+    if (name === 'files') {
+      const names = fs.readdirSync(path(a+'/files'))
+      assert.deepEqual(names, fs.readdirSync(path(b+'/files')))
+      for (const f of names) assert.deepEqual(read(a+'/files/'+f), read(b+'/files/'+f), f)
+    } else assert.deepEqual(read(a+'/'+name), read(b+'/'+name), name)
+  }
+}
+
+function fixture() {
+  const cc = process.env.WASI_CC || 'wasm32-wasi-clang'
+  const build = (src, dest) => command(cc, ['-O2', '-Wl,--strip-all', '-Wl,--max-memory=134217728', src, '-o', dest])
+  build(join(root, 'tests/state.c'), 'state.wasm')
+  write('stock', 'abcdef')
+  write('once', '!')
+  write('notes', 'yesterday\n')
+  const spec = {title: 'A shop', moment: 'Stock update', choices: {left: 'A', right: 'B'},
+    files: {stock:'stock', notes:'notes', once:'once'}, args: ['q'], seed: 5678}
+  for (const x of [2,7]) {
+    write('case.json', JSON.stringify({...spec, prefix: String(x)}))
+    const fork = x+'.fork'
+    run('capture', 'state.wasm', 'case.json', '-o', fork)
+    const initial = read(fork)
+    const record = unpack(initial)
+    assert.equal(record.spec.prefix, '')
+    assert.ok(!record.entries.some(([name]) => name === 'once'))
+    assert.ok(Buffer.byteLength(record.saved.memory, 'base64') >= 400000)
+    assert.ok(record.saved.stack.length > 0)
+    const a = x*3+2, b = a*3+1, c = b*3
+    const token = randomBytes(8).toString('hex')
+    const pipe = args => command(process.execPath, [cli, ...args], 0, 'C'+token)
+    pipe(['resume', fork, '--stdin', '-o', x+'new'])
+    pipe(['run', 'state.wasm', 'case.json', '--stdin', '-o', x+'direct'])
+    compare(x+'new', x+'direct')
+    const transformed = Array.from(token, (ch, i) => c * ch.charCodeAt(0) + i)
+    assert.equal(read(x+'new/stdout').toString().split('\n')[2], transformed.join(' ')+' ')
+    console.log('Off-menu decision chosen after capture matched the uninterrupted run')
+    assert.ok(record.state.rng !== spec.seed && record.state.ticks === 1)
+    assert.equal(record.state.offset, 1)
+    assert.deepEqual(record.state.fds.map(([,d]) => d).filter(d => d.name === 'stock').map(d => d.pos), [1,3])
+    for (const [name, letter] of Object.entries(spec.choices)) {
+      const dest = x + name
+      run('run', 'state.wasm', 'case.json', name, '-o', dest+'-ordinary')
+      run('resume', fork, name, '-o', dest)
+      compare(dest, dest+'-ordinary')
+      const expected = a * (1 + b * (1 + c + letter.charCodeAt(0)))
+      assert.equal(read(dest+'/stdout').toString(), `entered once ${x}\nready\nscore ${expected}\n`)
+      assert.equal(read(dest+'/stderr').toString(), `last ${x}\n`)
+      assert.equal(read(dest+'/files/stock').toString(), expected % 2 ? 'aYcdef' : 'aNcdef')
+      assert.ok(read(dest+'/files/notes').toString().startsWith(`yesterday\nbuffered ${x}\n${expected} `))
+      const report = json(dest+'/report.json')
+      const direct = json(dest+'-ordinary/report.json')
+      assert.equal(report.ticks, 2)
+      assert.equal(report.rng, direct.rng)
+      assert.ok(report.hostCalls < direct.hostCalls)
+      console.log(`prefix ${x}, choice ${letter}, nested score ${expected}`)
+    }
+    assert.deepEqual(read(fork), initial)
+  }
+  write('case.json', JSON.stringify({...spec, files: {x:'../stock'}}))
+  assert.match(fails('capture','state.wasm','case.json','-o','bad.fork'), /portable filename/)
+  write('case.json', JSON.stringify(spec))
+  write('unsupported.c', '__attribute__((import_module("env"),import_name("io"))) int io(void); int main(void){return io();}')
+  build('unsupported.c', 'bad.wasm')
+  assert.match(fails('capture','bad.wasm','case.json','-o','bad.fork'), /Unsupported import env.io/)
+  write('no-pause.c', '#include <stdio.h>\nint main(int argc, char **argv){return argc > 10 ? getchar() : 0;}')
+  build('no-pause.c', 'end.wasm')
+  assert.match(fails('capture','end.wasm','case.json','-o','bad.fork'), /without a pending/)
+  assert.ok(!fs.existsSync(path('bad.fork')))
+  console.log('Nested locals, virtual host and rejected states passed')
+}
+
+try {
+  if (process.argv.includes('--build')) fixture()
+  if (!process.argv.includes('--fixture-only')) {
+    write('pump.fork', fs.readFileSync(join(root, 'examples/pump.fork')))
+    const original = read('pump.fork')
+    fs.chmodSync(path('pump.fork'), 0o444)
+    const info = run('inspect', 'pump.fork')
+    assert.match(info, /4059 hydraulic solves/)
+    fs.symlinkSync(cli, path('reader.mjs'))
+    const linked = (...args) => command(process.execPath, [path('reader.mjs'), ...args]).stdout
+    assert.equal(linked('inspect', 'pump.fork'), info)
+    write('import.mjs', "import { unpack } from './reader.mjs'\nconsole.log(typeof unpack)\n")
+    const imported = command(process.execPath, ['import.mjs', 'inspect', 'pump.fork'])
+    assert.equal(imported.stdout, 'function\n')
+    assert.equal(imported.stderr, '')
+    console.log('Direct CLI, symlink and side-effect-free module import passed')
+    assert.deepEqual(fs.readdirSync(temp).filter(x => x.startsWith('pump')), ['pump.fork'])
+    for (const [choice, level] of [['run','127.99'],['stop','105.84'],['auto','111.91']]) {
+      const out = run('resume', 'pump.fork', choice, '-o', choice)
+      assert.ok(!out.includes('READY') && out.includes('tank 2 ' + level + ' ft'))
+      assert.equal(json(choice+'/report.json').stdoutBefore, 138)
+    }
+    const plans = run('compare', 'pump.fork', '-o', 'plans')
+    assert.match(plans, /Files that differ  ·  tank.csv/)
+    for (const name of ['stop','auto','run']) compare('plans/'+name, name)
+    write('hopper.fork', fs.readFileSync(join(root, 'examples/hopper.fork')))
+    run('compare', 'hopper.fork', '-o', 'tray')
+    for (const [name, n] of [['hold',0],['narrow',2],['wide',9]]) {
+      assert.ok(read('tray/'+name+'/stdout').toString().includes('Step 1860   '+n+' delivered'))
+    }
+    linked('resume', 'pump.fork', 'run', '-o', 'again')
+    compare('again', 'run')
+    assert.match(fails('resume','pump.fork','stop','-o','again'), /Already exists/)
+    assert.match(fails('resume','pump.fork','typo','-o','unused'), /Select a choice/)
+    const damaged = Buffer.from(original)
+    damaged[damaged.length-10] ^= 1
+    write('damaged.fork', damaged)
+    assert.match(fails('resume','damaged.fork','run','-o','unused'), /Damaged/)
+    assert.ok(!fs.existsSync(path('unused')))
+    assert.deepEqual(read('pump.fork'), original)
+    console.log('Offline example, independent branches, repeatability and failure paths passed')
+  }
+} finally {
+  fs.rmSync(temp, {recursive: true, force: true})
+}

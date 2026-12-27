@@ -1,0 +1,43 @@
+# Building the examples
+
+The two trusted snapshots one directory below the project root run with Node.js alone. Rebuild only if you want to inspect, change or check the sender side. Commands below start at the root of the repository and use fresh output names.
+
+Use a C compiler targeting wasm32-wasi Preview 1 with wasi-libc. The examples were built with Clang 18.1.3, LLD 18, compiler-rt for wasm32, wasi-libc revision 4362b18 and Binaryen 108 on Ubuntu 24.04. An equivalent WASI SDK compiler can produce different bytes. Use the same original module for the uninterrupted control. With WASI SDK, set `WASI_CC` to the absolute path of its `bin/wasm32-wasi-clang` or use its `bin/clang` with the WASI sysroot configured. The sender also needs `wasm-opt` on PATH.
+
+## Day 15 at midnight
+
+[OpenWaterAnalytics EPANET 2.3.5](https://github.com/OpenWaterAnalytics/EPANET/tree/v2.3.5) solves the hydraulics of its Example Network 1. [Our driver](pump/main.c) asks for one character after 14 simulated days on automatic controls. The operator can hold pump 9 off, run it for three hours or leave its level triggers in control. Compare the water left in tank 2 with the electricity consumed. This is a teaching network.
+
+The program calls the toolkit's regular hydraulic step functions. It keeps a CSV open and flushes it at the decision. EPANET's report still has buffered data at that point. Neither file is a restart input. The example disables results saving with `EN_NOSAVE`. EPANET hydraulic result files are useful for reusing a past flow history in a water quality analysis. They do not resume this live solver and caller at an unanswered input.
+
+Place a reviewed copy of the [pinned source archive](https://codeload.github.com/OpenWaterAnalytics/EPANET/tar.gz/refs/tags/v2.3.5) at `epanet-2.3.5.tar.gz`. The build verifies its digest and the supplied network, authors and license. It uses Node, tar, patch, a POSIX shell and the compiler. The [portability patch](pump/wasi.patch) avoids unused temporary names and fixes report timestamps to the Unix epoch. It only fits this in-memory scenario. No solver equation or checkpoint logic changes.
+
+```sh
+examples/pump/build.sh epanet-2.3.5.tar.gz pump.wasm
+node forkfile.mjs capture pump.wasm examples/pump/case.json -o midnight.fork
+node forkfile.mjs run pump.wasm examples/pump/case.json auto -o from-zero
+node forkfile.mjs resume midnight.fork auto -o from-midnight
+diff -r from-zero/files from-midnight/files
+cmp from-zero/stdout from-midnight/stdout
+cmp from-zero/stderr from-midnight/stderr
+```
+
+All three comparisons should be silent. Automatic control turns the pump on at 02:12:44 in this build. Compare identical Wasm builds for byte equality. A native build can round individual samples differently.
+
+The original [network](pump/Net1.inp), [authors](pump/AUTHORS) and [MIT license](pump/LICENSE) travel with the saved model. Preserve the authors and license with any redistributed copies.
+
+## A gate above a passing tray
+
+[Physac 1.1](https://github.com/victorfisac/Physac/tree/587b63926010593eedf29ef74e3aa22c1a507925) is Victor Fisac's C rigid-body engine. The [unmodified header](hopper/physac.h) includes its zlib/libpng notice. The [example](hopper/main.c) drives the internal fixed step directly, without the wall-clock wrapper, graphics or threads. A seeded random stream perturbs the starting positions. After 1,300 steps a tray passes under the hopper. Choose a gate displacement of 0, 14 or 42 simulation units. Count centers below the outlet at step 1,860. This is an illustration of contact dynamics.
+
+```sh
+"$WASI_CC" -O2 -ffp-contract=off -Wl,--strip-all -Wl,--max-memory=134217728 examples/hopper/main.c -o hopper.wasm
+node forkfile.mjs capture hopper.wasm examples/hopper/case.json -o gate.fork
+node forkfile.mjs compare gate.fork -o tray
+```
+
+The bundled build delivers 0, 2 or 9 of the 12 marbles for hold, narrow or wide. Each `positions.csv` contains the same settling history and the subsequent motion for that choice.
+
+## Notices for linked code
+
+Keep these compiler and C library notices with the example binaries. The [wasi-libc notices](licenses/wasi-libc.txt) include musl and cloudlibc. See also [compiler-rt and the LLVM exceptions](licenses/compiler-rt.txt) and the [Apache 2.0 license](licenses/Apache-2.0.txt). Forkfile uses Binaryen as an external build tool.

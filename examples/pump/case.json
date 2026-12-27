@@ -1,0 +1,8 @@
+{
+  "title": "EPANET | Shift the pump load",
+  "moment": "After 14 days on automatic control, choose whether to run pump 9 for the next three hours.",
+  "choices": {"stop": "0\n", "run": "1\n", "auto": "a\n"},
+  "files": {"Net1.inp": "Net1.inp", "LICENSE": "LICENSE", "AUTHORS": "AUTHORS"},
+  "notices": "OWA EPANET 2.3.5, MIT license. Original AUTHORS and LICENSE included. Example network only.",
+  "seed": 42
+}

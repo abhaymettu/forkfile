@@ -1,0 +1,681 @@
+#!/usr/bin/env node
+// Forkfile v1. Everything a recipient needs apart from Node and a trusted .fork.
+import * as fs from 'node:fs'
+import { dirname, join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { gzipSync, gunzipSync } from 'node:zlib'
+import { pathToFileURL } from 'node:url'
+
+const MiB = 1024 ** 2
+const PAGE = 65536
+const MAX_PAGES = 2048
+const MAX_FILES = 16 * MiB
+const MAX_CODE = 16 * MiB
+const WASI = 'wasi_snapshot_preview1'
+const check = (ok, reason) => { if (!ok) throw new Error(reason) }
+const hash = data => createHash('sha256').update(data).digest('hex')
+const encode = bytes => bytes.toString('base64')
+const decode = str => Buffer.from(str, 'base64')
+const elapsed = start => +(performance.now() - start).toFixed(3)
+const visible = str => str.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '�')
+const own = (obj, key) => Object.hasOwn(obj, key)
+
+function read(path, limit) {
+  const stats = fs.lstatSync(path)
+  check(stats.isFile() && stats.size <= limit, `Expected a regular file of at most ${limit} bytes at ${path}`)
+  return fs.readFileSync(path)
+}
+
+function filename(s) {
+  check(typeof s === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,119}$/.test(s)
+    && !s.endsWith('.') && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s),
+  `Expected one portable filename, got ${JSON.stringify(s)}`)
+  return s
+}
+
+function validateCase(c) {
+  for (const field of ['title', 'moment']) {
+    check(typeof c[field] === 'string' && c[field].trim(), `Give the case a ${field}`)
+  }
+  check(c.choices && typeof c.choices === 'object' && !Array.isArray(c.choices)
+    && new Set(Object.values(c.choices)).size >= 2, 'Give at least two distinct choice strings')
+  for (const [name, value] of Object.entries(c.choices)) {
+    check(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,55}$/.test(name) && typeof value === 'string',
+      'Use short choice names with text input values')
+  }
+  check(Array.isArray(c.args) && c.args.every(s => typeof s === 'string' && !s.includes('\0')), 'Invalid args')
+  check(typeof c.prefix === 'string', 'Expected prefix text')
+  check(Number.isInteger(c.seed) && c.seed >= 1 && c.seed <= 0xffffffff, 'Use a nonzero uint32 seed')
+  check(!c.notices || typeof c.notices === 'string', 'Expected text in notices')
+  check(Buffer.byteLength(JSON.stringify(c)) <= MiB, 'Case metadata exceeds 1 MiB')
+  return c
+}
+
+export function loadCase(path) {
+  const {files = {}, ...input} = JSON.parse(read(path, MiB))
+  const spec = validateCase({args: [], seed: 1, prefix: '', ...input})
+  for (const name of Object.keys(spec)) {
+    check(['args','seed','prefix','title','moment','choices','notices'].includes(name), `Unknown case key ${name}`)
+  }
+  // The sender selects explicit sibling files. No glob, symlink, absolute path or parent.
+  check(files && typeof files === 'object' && !Array.isArray(files), 'files must be a name mapping')
+  const entries = []
+  let left = MAX_FILES
+  for (const [name, local] of Object.entries(files)) {
+    const bytes = read(join(dirname(path), filename(local)), left)
+    entries.push([filename(name), encode(bytes)])
+    left -= bytes.length
+  }
+  return {spec, entries}
+}
+
+// A small decoder for the supported core Wasm profile. The engine validates types
+// and section structure. Walk instructions (not raw bytes) to exclude hidden
+// mutable state such as table.set and data.drop even in rarely reached code.
+class Cursor {
+  constructor(bytes) { this.b = bytes; this.i = 0 }
+  get more() { return this.i < this.b.length }
+  byte() { check(this.more, 'Truncated wasm'); return this.b[this.i++] }
+  take(n) {
+    this.i += n
+    check(this.i <= this.b.length, 'Truncated wasm section')
+    return this.b.subarray(this.i - n, this.i)
+  }
+  u32() {
+    let result = 0
+    for (let shift = 0; shift <= 28; shift += 7) {
+      const b = this.byte()
+      result += (b & 127) * 2 ** shift
+      if (b < 128) return result
+    }
+    throw new Error('Invalid wasm integer')
+  }
+  leb() { while (this.byte() & 128) {} }
+}
+
+function uleb(n) {
+  const arr = []
+  do { arr.push((n & 127) | (n > 127 ? 128 : 0)); n >>>= 7 } while (n)
+  return Buffer.from(arr)
+}
+
+function scanCode(c) {
+  const n = c.u32()
+  for (let i = 0; i < n; ++i) {
+    const body = new Cursor(c.take(c.u32()))
+    for (let j = body.u32(); j; --j) { body.u32(); body.byte() }
+    while (body.more) {
+      const op = body.byte()
+      if ([0, 1, 5, 11, 15, 26, 27].includes(op) || (op >= 0x45 && op <= 0xc4)) continue
+      if ([2, 3, 4, 12, 13, 16, 63, 64, 65, 66].includes(op) || (op >= 32 && op <= 36)) body.leb()
+      else if (op === 14) { for (let j = body.u32() + 1; j; --j) body.leb() }
+      else if (op === 17 || (op >= 40 && op <= 62)) { body.leb(); body.leb() }
+      else if (op === 67) body.take(4)
+      else if (op === 68) body.take(8)
+      else if (op === 0xfc) {
+        const ext = body.u32()
+        if (ext === 10) { body.leb(); body.leb() } // memory.copy
+        else if (ext === 11) body.leb() // memory.fill
+        else check(ext <= 7, 'Unsupported bulk operation, passive segments or mutable table')
+      } else throw new Error(`Unsupported wasm opcode 0x${op.toString(16)} (use scalar single-threaded WASI)`)
+    }
+  }
+}
+
+// Make every mutable integer global addressable, including the C stack
+// pointer and Binaryen bookkeeping. Don't rely on toolchain symbol names.
+function profile(bytes, expose = false) {
+  check(bytes.length <= MAX_CODE, 'Module exceeds 16 MiB')
+  const compiled = new WebAssembly.Module(bytes)
+  const imports = WebAssembly.Module.imports(compiled)
+  for (const {module, name, kind} of imports) {
+    check(module === WASI && kind === 'function' && own(syscalls, name),
+      `Unsupported import ${module}.${name}. Only the virtual WASI subset is available`)
+  }
+  check(imports.some(i => i.name === 'fd_read'), 'No WASI fd_read import. Supply a command that reads stdin')
+  const exported = WebAssembly.Module.exports(compiled)
+  check(exported.some(e => e.name === '_start' && e.kind === 'function') &&
+        exported.some(e => e.name === 'memory' && e.kind === 'memory'), 'Expected _start and memory exports')
+  const c = new Cursor(bytes)
+  const output = [c.take(8)]
+  const keys = []
+  while (c.more) {
+    const id = c.byte()
+    let section = c.take(c.u32())
+    const s = new Cursor(section)
+    if (id === 5) {
+      check(s.u32() === 1, 'One linear memory required')
+      const flags = s.u32()
+      check(flags <= 1 && s.u32() <= MAX_PAGES && (!flags || s.u32() <= MAX_PAGES),
+        'Use non-shared wasm32 memory up to 128 MiB')
+    } else if (id === 6) {
+      const count = s.u32()
+      for (let i = 0; i < count; i++) {
+        const type = s.byte(), mutable = s.byte()
+        if (mutable) {
+          check(type === 127 || type === 126, 'Only i32/i64 mutable globals are portable in v1')
+          keys.push({name: `__fork_g${i}`, index: i, wide: type === 126})
+        }
+        const op = s.byte()
+        if (op === 65 || op === 66) s.leb()
+        else if (op === 67) s.take(4)
+        else if (op === 68) s.take(8)
+        else throw new Error('Unsupported global initializer')
+        check(s.byte() === 11, 'Extended global initializer')
+      }
+    } else if (id === 7 && expose) {
+      const count = s.u32()
+      const additions = keys.flatMap(({name, index}) =>
+        [uleb(name.length), Buffer.from(name), Buffer.of(3), uleb(index)])
+      section = Buffer.concat([uleb(count + keys.length), section.subarray(s.i), ...additions])
+    } else if (id === 8) throw new Error('Wasm start sections run before restore. Export _start instead')
+    else if (id === 10) scanCode(s)
+    if (expose) output.push(Buffer.of(id), uleb(section.length), section)
+  }
+  return {compiled, keys, bytes: expose ? Buffer.concat(output) : bytes}
+}
+
+export function prepare(raw) {
+  const {compiled} = profile(raw)
+  check(!WebAssembly.Module.exports(compiled).some(e => /^(asyncify_|__fork_g)/.test(e.name)),
+    'Capture the original WASI command before Asyncify')
+  const proc = spawnSync('wasm-opt', ['-', '--asyncify', '-O1',
+    '--pass-arg=asyncify-imports@wasi_snapshot_preview1.fd_read', '-o', '-'], {
+    input: raw, maxBuffer: MAX_CODE, timeout: 60_000,
+    env: {PATH: process.env.PATH, BINARYEN_CORES: '1'}
+  })
+  check(!proc.error, `Capture needs Binaryen wasm-opt on PATH (${proc.error?.message})`)
+  check(proc.status === 0, `Binaryen failed. ${proc.stderr.toString().slice(0,900)}`)
+  const instrumented = profile(proc.stdout, true).bytes
+  return profile(instrumented)
+}
+
+// Virtual Preview 1 host. Nothing here opens a real descriptor, samples the
+// machine's clock, reads its environment or asks the OS for random bytes.
+const BADF = 8, EXIST = 20, INVAL = 28, NOENT = 44, NOTSUP = 58, SPIPE = 70, DENIED = 76
+const TTY = 2, DIR = 3, FILE = 4
+
+class World {
+  constructor(spec, entries, state) {
+    this.spec = spec
+    this.args = ['simulation', ...spec.args].map(s => Buffer.from(s + '\0'))
+    this.prefix = Buffer.from(spec.prefix)
+    this.choice = null
+    this.offset = state?.offset ?? 0
+    this.inputBase = state?.offset ?? this.prefix.length
+    this.rng = state?.rng ?? spec.seed
+    this.ticks = state?.ticks ?? 0
+    this.calls = 0
+    this.files = new Map()
+    this.fds = new Map(structuredClone(state?.fds) ?? [
+      [0, {type: TTY, read: true}], [1, {type: TTY, write: true}],
+      [2, {type: TTY, write: true}], [3, {type: DIR}]
+    ])
+    this.total = 0
+    for (const [name, b64] of entries) {
+      this.add(filename(name), decode(b64))
+    }
+    this.streams = [null, decode(state?.out ?? ''), decode(state?.err ?? '')]
+    this.charge(this.streams[1].length + this.streams[2].length)
+    this.imports = {[WASI]: Object.fromEntries(Object.entries(syscalls).map(([name, fn]) =>
+      [name, (...args) => {
+        check(!this.unwinding && (!this.rewinding || name === 'fd_read'), 'Unexpected host call during stack transfer')
+        this.calls++
+        return fn.call(this, ...args)
+      }]))}
+  }
+  save() {
+    return {
+      entries: [...this.files].map(([name, bytes]) => [name, encode(bytes)]),
+      state: {fds: [...this.fds], rng: this.rng, ticks: this.ticks, offset: this.offset,
+        out: encode(this.streams[1]), err: encode(this.streams[2])}
+    }
+  }
+  charge(n) {
+    this.total += n
+    check(this.total <= MAX_FILES, 'Virtual files and streams exceed 16 MiB')
+  }
+  add(name, bytes) {
+    check(this.files.size < 256 && ![...this.files.keys()].some(key => key.toLowerCase() === name.toLowerCase()),
+      'Too many files or a case-insensitive filename collision')
+    this.charge(bytes.length)
+    this.files.set(name, bytes)
+  }
+  get mem() { return Buffer.from(this.e.memory.buffer) }
+  span(p, n) {
+    const b = this.mem
+    check(p >= 0 && n >= 0 && p + n <= b.length, 'Invalid guest memory range')
+    return b.subarray(p, p+n)
+  }
+  name(fd, p, n) {
+    check(this.fds.get(fd)?.type === DIR, 'Expected a virtual directory')
+    return filename(this.span(p, n).toString().replace(/^(\.\/)+/, ''))
+  }
+  stat(type, p, name) {
+    const stat = this.span(p, 64)
+    stat.fill(0)
+    stat[16] = type
+    stat.writeBigUInt64LE(1n, 24)
+    if (name) stat.writeBigUInt64LE(BigInt(this.files.get(name).length), 32)
+    return 0
+  }
+  vectors(p, count) {
+    check(count >= 0 && count <= 1024, 'Invalid I/O vector count')
+    const v = this.span(p, count * 8)
+    return Array.from({length: count}, (_, i) =>
+      this.span(v.readUInt32LE(i*8), v.readUInt32LE(i*8 + 4)))
+  }
+  resize(name, size) {
+    const old = this.files.get(name)
+    this.charge(size - old.length)
+    const b = Buffer.alloc(size)
+    old.copy(b)
+    this.files.set(name, b)
+    return b
+  }
+  seek(fd, off, whence, result) {
+    const d = this.fds.get(fd)
+    if (!d) return BADF
+    if (d.type !== FILE) return SPIPE
+    if (![0,1,2].includes(whence)) return INVAL
+    const next = Number(off) + [0, d.pos, this.files.get(d.name).length][whence]
+    if (next < 0 || next > MAX_FILES) return INVAL
+    d.pos = next
+    this.mem.writeBigUInt64LE(BigInt(next), result)
+    return 0
+  }
+}
+
+const syscalls = {
+  args_sizes_get(argc, len) {
+    this.mem.writeUInt32LE(this.args.length, argc)
+    this.mem.writeUInt32LE(this.args.reduce((n,s) => n + s.length, 0), len)
+    return 0
+  },
+  args_get(ptr, p) {
+    for (const s of this.args) {
+      this.mem.writeUInt32LE(p, ptr)
+      s.copy(this.span(p, s.length))
+      p += s.length
+      ptr += 4
+    }
+    return 0
+  },
+  environ_sizes_get(count, len) {
+    this.mem.writeUInt32LE(0, count)
+    this.mem.writeUInt32LE(0, len)
+    return 0
+  },
+  environ_get() { return 0 },
+  random_get(p, n) {
+    // xorshift32, one step per byte so chunk boundaries don't matter.
+    const bytes = this.span(p, n)
+    let x = this.rng
+    for (let i = 0; i < n; ++i) {
+      x ^= x << 13; x ^= x >>> 17; x ^= x << 5
+      bytes[i] = x & 255
+    }
+    this.rng = x >>> 0
+    return 0
+  },
+  clock_res_get(id, p) {
+    if (id !== 0 && id !== 1) return INVAL
+    this.mem.writeBigUInt64LE(1000000n, p)
+    return 0
+  },
+  clock_time_get(id, precision, p) {
+    if (id !== 0 && id !== 1) return INVAL
+    const epoch = id === 0 ? 1704067200000000000n : 0n
+    this.mem.writeBigUInt64LE(epoch + BigInt(this.ticks++) * 1000000n, p)
+    return 0
+  },
+  fd_prestat_get(fd, p) {
+    if (this.fds.get(fd)?.type !== DIR) return BADF
+    this.mem.writeUInt32LE(0, p)
+    this.mem.writeUInt32LE(1, p+4)
+    return 0
+  },
+  fd_prestat_dir_name(fd, p, n) {
+    if (this.fds.get(fd)?.type !== DIR || n < 1) return BADF
+    this.mem[p] = 46 // "."
+    return 0
+  },
+  fd_fdstat_get(fd, p) {
+    const d = this.fds.get(fd)
+    if (!d) return BADF
+    const stat = this.span(p, 24)
+    stat.fill(0)
+    stat[0] = d.type
+    stat[2] = d.append ? 1 : 0
+    const rights = d.type === DIR ? 0x4002400n : (d.read ? 2n : 0n) | (d.write ? 64n : 0n)
+      | (d.type === FILE ? 0x600024n : 0n)
+    stat.writeBigUInt64LE(rights, 8)
+    if (d.type === DIR) stat.writeBigUInt64LE(0x600066n, 16)
+    return 0
+  },
+  fd_fdstat_set_flags(fd, flags) {
+    const d = this.fds.get(fd)
+    if (!d) return BADF
+    if (flags & ~1 || d.type !== FILE) return NOTSUP
+    d.append = !!(flags & 1)
+    return 0
+  },
+  fd_filestat_get(fd, p) {
+    const d = this.fds.get(fd)
+    return d ? this.stat(d.type, p, d.name) : BADF
+  },
+  path_filestat_get(fd, flags, p, n, result) {
+    const name = this.name(fd, p, n)
+    return this.files.has(name) ? this.stat(FILE, result, name) : NOENT
+  },
+  path_open(dir, lookup, p, n, flags, rights, inherited, fdflags, result) {
+    const name = this.name(dir, p, n)
+    if (flags & 2 || fdflags & ~1) return NOTSUP
+    if (!this.files.has(name)) {
+      if (!(flags & 1)) return NOENT
+      this.add(name, Buffer.alloc(0))
+    } else if ((flags & 5) === 5) return EXIST
+    const write = !!(rights & 64n)
+    if (flags & 8) {
+      if (!write) return DENIED
+      this.resize(name, 0)
+    }
+    let fd = 4
+    while (this.fds.has(fd)) fd++
+    check(fd < 1024, 'Too many virtual descriptors')
+    this.fds.set(fd, {type: FILE, name, pos: 0, append: !!(fdflags & 1), read: !!(rights & 2n), write})
+    this.mem.writeUInt32LE(fd, result)
+    return 0
+  },
+  path_unlink_file(dir, p, n) {
+    const name = this.name(dir, p, n)
+    if (!this.files.has(name)) return NOENT
+    check(![...this.fds.values()].some(d => d.name === name), 'Cannot unlink an open virtual file')
+    this.charge(-this.files.get(name).length)
+    this.files.delete(name)
+    return 0
+  },
+  fd_seek(fd, off, w, p) { return this.seek(fd, off, w, p) },
+  fd_tell(fd, p) { return this.seek(fd, 0n, 1, p) },
+  fd_close(fd) { return this.fds.delete(fd) ? 0 : BADF },
+  fd_sync(fd) { return this.fds.has(fd) ? 0 : BADF },
+  fd_filestat_set_size(fd, size) {
+    const d = this.fds.get(fd)
+    if (d?.type !== FILE || !d.write) return BADF
+    if (size < 0n || size > BigInt(MAX_FILES)) return INVAL
+    this.resize(d.name, Number(size))
+    return 0
+  },
+  fd_read(fd, p, count, result) {
+    if (this.rewinding) {
+      this.finishRewind([fd, p, count, result])
+    }
+    const d = this.fds.get(fd)
+    if (!d?.read) return BADF
+    const vectors = this.vectors(p, count)
+    const prefix = this.offset < this.prefix.length
+    if (fd === 0 && !prefix && !this.choice && vectors.some(v => v.length)) {
+      this.pause([fd, p, count, result])
+      return 0
+    }
+    // Never coalesce prefix and choice, including on the uninterrupted path.
+    const data = fd ? this.files.get(d.name) : prefix ? this.prefix : this.choice ?? Buffer.alloc(0)
+    let pos = fd ? d.pos : prefix ? this.offset : this.offset - this.inputBase
+    let total = 0
+    for (const dst of vectors) {
+      const n = Math.min(dst.length, Math.max(0, data.length - pos))
+      if (n) data.copy(dst, 0, pos, pos+n)
+      pos += n
+      total += n
+      if (n < dst.length) break
+    }
+    if (fd) d.pos = pos
+    else this.offset += total
+    this.mem.writeUInt32LE(total, result)
+    return 0
+  },
+  fd_write(fd, p, count, result) {
+    const d = this.fds.get(fd)
+    if (!d?.write) return BADF
+    const vectors = this.vectors(p, count)
+    const n = vectors.reduce((n, src) => n + src.length, 0)
+    if (d.type === TTY) {
+      this.charge(n)
+      this.streams[fd] = Buffer.concat([this.streams[fd], ...vectors])
+    } else if (n) {
+      let data = this.files.get(d.name)
+      if (d.append) d.pos = data.length
+      if (d.pos + n > data.length) data = this.resize(d.name, d.pos + n)
+      for (const src of vectors) d.pos += src.copy(data, d.pos)
+    }
+    this.mem.writeUInt32LE(n, result)
+    return 0
+  },
+  proc_exit(status) { this.status = status; throw EXIT }
+}
+const EXIT = Symbol('WASI exit')
+
+// Asyncify's unwind and rewind execute only generated bookkeeping between
+// _start and the pending import. Borrow the first bytes of linear memory for
+// that interval. Save the original bytes BEFORE unwind, restore them BEFORE
+// satisfying the read. memory.size and the allocator's break never change.
+const HEADER = 8
+const BASE = HEADER + 8
+
+export function execute(program, {spec, entries, state, saved}, choice) {
+  const {compiled, keys} = program
+  check(choice === undefined || choice === '--stdin' || own(spec.choices, choice),
+    `Select a choice from ${Object.keys(spec.choices).join(', ')}`)
+  const world = new World(spec, entries, state)
+  const e = world.e = new WebAssembly.Instance(compiled, world.imports).exports
+  const before = world.streams[1].length
+  let snapshot, reached, resumed
+  if (choice === '--stdin') {
+    check(!process.stdin.isTTY, 'Pipe exact decision bytes into --stdin')
+    world.choice = fs.readFileSync(0)
+    check(world.choice.length <= MiB, 'Decision exceeds 1 MiB')
+  } else if (choice !== undefined) world.choice = Buffer.from(spec.choices[choice])
+  world.pause = readArgs => {
+    reached = performance.now()
+    const mem = world.mem
+    check(!snapshot && mem.length <= MAX_PAGES * PAGE, 'Invalid capture memory size')
+    snapshot = {
+      memory: Buffer.from(mem), readArgs,
+      globals: keys.map(({name}) => String(e[name].value))
+    }
+    mem.writeUInt32LE(BASE, HEADER)
+    mem.writeUInt32LE(mem.length, HEADER + 4)
+    world.unwinding = true
+    e.asyncify_start_unwind(HEADER)
+  }
+
+  if (saved) {
+    check(choice !== undefined && Number.isSafeInteger(state.offset) && state.offset >= 0 && !world.prefix.length, 'Invalid resume input')
+    const memory = decode(saved.memory)
+    check(memory.length % PAGE === 0 && memory.length <= MAX_PAGES * PAGE, 'Invalid saved memory')
+    e.memory.grow((memory.length - world.mem.length) / PAGE)
+    check(keys.length === saved.globals.length, 'Missing global state')
+    keys.forEach(({name, wide}, i) => { e[name].value = wide ? BigInt(saved.globals[i]) : Number(saved.globals[i]) })
+    const stack = decode(saved.stack)
+    const mem = world.mem
+    check(stack.length && stack.length + BASE <= mem.length, 'Invalid stack size')
+    memory.copy(mem)
+    stack.copy(mem, BASE)
+    mem.writeUInt32LE(BASE + stack.length, HEADER)
+    mem.writeUInt32LE(mem.length, HEADER + 4)
+    world.rewinding = true
+    world.finishRewind = args => {
+      check(e.asyncify_get_state() === 2 && world.mem.readUInt32LE(HEADER) === BASE &&
+        args.every((x, i) => x === saved.readArgs[i]), 'Rewind missed the saved stdin read')
+      e.asyncify_stop_rewind()
+      memory.copy(world.mem, 0, 0, BASE + stack.length)
+      world.rewinding = false
+      resumed = performance.now()
+    }
+    e.asyncify_start_rewind(HEADER)
+  }
+
+  const started = performance.now()
+  try { e._start() }
+  catch (error) {
+    if (error !== EXIT) {
+      if (world.unwinding) throw new Error(`Could not unwind within guest memory (${error.message})`)
+      throw error
+    }
+  }
+  const ended = performance.now()
+  check(!world.rewinding, 'Guest never returned to the pending read')
+  check(!world.status, `Guest exited ${world.status}. ${world.streams[2].toString().slice(-500)}`)
+  if (choice === undefined) {
+    check(snapshot && e.asyncify_get_state() === 1, 'Command ended without a pending stdin read. No capture made')
+    e.asyncify_stop_unwind()
+    const end = world.mem.readUInt32LE(HEADER)
+    check(end > BASE && end <= world.mem.length, 'Invalid or overflowing Asyncify stack')
+    const stack = world.mem.subarray(BASE, end)
+    // Drop the consumed host-side input. The guest may of course have
+    // retained copies of it in linear memory or in output files.
+    const captured = {spec: {...spec, prefix: ''}, ...world.save(), saved: {
+      ...snapshot, memory: encode(snapshot.memory), stack: encode(stack)
+    }}
+    return {captured, warmupMs: reached - started, captureMs: elapsed(reached), calls: world.calls}
+  }
+  return {world, continued: world.streams[1].subarray(before), guestMs: ended - (resumed ?? started),
+    rewindMs: resumed && resumed - started}
+}
+
+const MAGIC = Buffer.from('FORKFILE\x01')
+export function pack(program, captured) {
+  const payload = Buffer.from(JSON.stringify({code: encode(program.bytes), ...captured}))
+  const data = gzipSync(payload, {level: 6})
+  check(data.length <= 180 * MiB, 'Compressed package too large')
+  return Buffer.concat([MAGIC, Buffer.from(hash(data), 'hex'), data])
+}
+
+export function unpack(bytes) {
+  check(bytes.subarray(0, MAGIC.length).equals(MAGIC), 'Expected a Forkfile v1 package')
+  const data = bytes.subarray(MAGIC.length + 32)
+  check(hash(data) === bytes.subarray(MAGIC.length, MAGIC.length+32).toString('hex'),
+    'Damaged package. Check the original file and transfer it again')
+  const record = JSON.parse(gunzipSync(data, {maxOutputLength: 235 * MiB}))
+  validateCase(record.spec)
+  check(record.saved && record.state && Array.isArray(record.entries), 'Incomplete checkpoint')
+  return record
+}
+
+function inspect(record) {
+  const {spec, saved, entries, state} = record
+  const length = b64 => Buffer.byteLength(b64, 'base64')
+  console.log(visible([
+    spec.title, spec.moment, '',
+    decode(state.out).toString().slice(-1200).trimEnd(),
+    '', 'Choices', ...Object.entries(spec.choices).map(([name, s]) => `  ${name}  →  ${JSON.stringify(s)}`),
+    '', 'Saved at an unfinished stdin read',
+    `  ${length(record.code)} B WASI code, ${length(saved.memory)} B memory, ${length(saved.stack)} B call stack, ${saved.globals.length} mutable globals`,
+    `  ${state.offset} B consumed on stdin, clock tick ${state.ticks}, deterministic random state`,
+    ...entries.map(([name, data]) => {
+      const cursors = state.fds.filter(([,d]) => d.name === name).map(([fd,d]) => `fd ${fd} at ${d.pos}`)
+      return `  ${filename(name)}  ${length(data)} B  ${cursors.join(', ')}`.trimEnd()
+    }),
+    '', 'Offline requirements  ·  Node.js 22+ and forkfile.mjs',
+    'Resume runs embedded WebAssembly. Only run trusted files.',
+    spec.notices || ''
+  ].join('\n')))
+}
+
+function writeNew(path, data) {
+  fs.writeFileSync(path, data, {flag: 'wx', mode: 0o600})
+}
+function result(dir, {world, continued, guestMs, rewindMs}, meta, print = true) {
+  fs.mkdirSync(dir, {mode: 0o700})
+  fs.mkdirSync(join(dir, 'files'), {mode: 0o700})
+  for (const [name, data] of world.files) writeNew(join(dir, 'files', filename(name)), data)
+  writeNew(join(dir, 'stdout'), world.streams[1])
+  writeNew(join(dir, 'stderr'), world.streams[2])
+  const report = {...meta, guestMs, rewindMs, hostCalls: world.calls,
+    stdoutBefore: world.streams[1].length - continued.length,
+    stdoutAfter: continued.length, rng: world.rng, ticks: world.ticks,
+    files: Object.fromEntries([...world.files].map(([name, bytes]) => [name, hash(bytes)]))}
+  writeNew(join(dir, 'report.json'), JSON.stringify(report, null, 2) + '\n')
+  if (print) console.log(visible(`${world.spec.title}  ·  ${meta.choice}\n${continued.toString().trimEnd()}\n\nSaved in ${dir}`))
+}
+
+function compare(dir, program, record, source) {
+  // Share only the compiled code. Create a new instance and host per branch.
+  const names = Object.keys(record.spec.choices)
+  for (const name of names) filename(name)
+  check(new Set(names.map(s => s.toLowerCase())).size === names.length, 'Choice names collide on some filesystems')
+  console.log(visible(record.spec.title + '\n' + record.spec.moment + '\n'))
+  console.log(visible(decode(record.state.out).toString().slice(-1200).trimEnd()))
+  fs.mkdirSync(dir, {mode: 0o700})
+  const digests = []
+  for (const choice of names) {
+    const started = performance.now()
+    const branch = execute(program, record, choice)
+    const report = {mode: 'resume', choice, source, elapsedMs: elapsed(started)}
+    result(join(dir, choice), branch, report, false)
+    const lines = branch.continued.toString().trimEnd().split('\n')
+    console.log(visible('\n' + choice + '  →  ' + lines.slice(-2).join('\n    ')))
+    digests.push(new Map([...branch.world.files].map(([name, bytes]) => [name, hash(bytes)])))
+  }
+  const files = new Set(digests.flatMap(d => [...d.keys()]))
+  const changed = [...files].filter(key => new Set(digests.map(d => d.get(key))).size > 1)
+  console.log(visible('\nFiles that differ  ·  ' + (changed.join(', ') || 'none') + '\nSaved in ' + dir))
+}
+
+const usage = `Forkfile  ·  share a decision inside a running simulation
+
+  node forkfile.mjs inspect FILE.fork
+  node forkfile.mjs resume FILE.fork CHOICE -o NEW_DIRECTORY
+  node forkfile.mjs compare FILE.fork -o NEW_DIRECTORY
+
+For senders
+  node forkfile.mjs capture COMMAND.wasm CASE.json -o FILE.fork
+  node forkfile.mjs run COMMAND.wasm CASE.json CHOICE -o NEW_DIRECTORY
+
+Use --stdin in place of CHOICE to pipe a new decision.\nInspect only reads data. Other commands execute trusted WebAssembly.
+Capture needs Binaryen wasm-opt. All commands work offline.`
+
+function main([cmd, ...args]) {
+  if (!cmd || ['-h','--help','help'].includes(cmd)) return console.log(usage)
+  const path = args[0]
+  if (cmd === 'inspect' && args.length === 1) return inspect(unpack(read(path, 181 * MiB)))
+  const expected = {resume: 4, compare: 3, capture: 4, run: 5}
+  check(own(expected, cmd) && args.length === expected[cmd] && args.at(-2) === '-o', usage)
+  const dest = args.at(-1)
+  check(!fs.existsSync(dest), `Already exists. Choose a new output path instead of ${dest}`)
+  const start = performance.now()
+  if (cmd === 'resume' || cmd === 'compare') {
+    const bytes = read(path, 181 * MiB)
+    const record = unpack(bytes)
+    const program = profile(decode(record.code))
+    if (cmd === 'compare') return compare(dest, program, record, hash(bytes))
+    const branch = execute(program, record, args[1])
+    return result(dest, branch, {mode: cmd, choice: args[1], source: hash(bytes), elapsedMs: elapsed(start)})
+  }
+  const raw = read(path, MAX_CODE)
+  const config = loadCase(args[1])
+  if (cmd === 'run') {
+    const branch = execute(profile(raw), config, args[2])
+    return result(dest, branch, {mode: cmd, choice: args[2], source: hash(raw), elapsedMs: elapsed(start)})
+  }
+  const program = prepare(raw)
+  const prepared = elapsed(start)
+  const {captured, warmupMs, captureMs} = execute(program, config)
+  const t = performance.now()
+  const bytes = pack(program, captured)
+  writeNew(dest, bytes)
+  const stored = elapsed(t)
+  inspect(unpack(bytes))
+  console.log(visible(`Saved ${dest}  ·  ${bytes.length} B\nPrepare ${prepared} ms   Warmup ${warmupMs.toFixed(3)} ms   Capture ${captureMs} ms   Compress and write ${stored} ms`))
+}
+
+// The entry path can be a symlink (including /tmp on macOS).
+if (import.meta.main ?? (process.argv[1] && fs.existsSync(process.argv[1]) &&
+    pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url)) {
+  try { main(process.argv.slice(2)) }
+  catch (error) {
+    console.error(visible(`Forkfile · ${error.message}`))
+    process.exitCode = 1
+  }
+}

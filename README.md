@@ -1,9 +1,109 @@
 # Forkfile
 
-Send someone a simulation at the moment a decision matters.
+Send a running simulation at an unanswered question. Open the same file offline, try a decision and come back for another. Each answer continues the saved call stack with its own copy of the simulation and its files.
 
-Imagine a traffic model that has just reached the morning rush. A bridge closes. Two planners open the same file offline and try different detours. Each can also run the original plan from the same instant. Neither needs the sender's machine.
+## It's midnight. Should pump 9 run?
 
-The first milestone is a working handoff on a real simulation, with independent continuations checked against uninterrupted runs. A second application will tell us how much work the next developer has to do.
+A water network has just completed **4,059 hydraulic solves over 14 days**. Tank 2 is at **119.9320 ft**. Running the pump all night costs electricity. Leaving it off draws down the tank. What changes by 03:00?
 
-This private repository is at the start of development. The traffic scenario illustrates the intended experience.
+You need **Node.js 22+**, [the reader](forkfile.mjs) and one trusted [pump.fork](examples/pump.fork). No npm install, compiler, source tree, remote service or sender connection. Run these commands from the checkout. If the two files are together, drop `examples/`.
+
+```sh
+node forkfile.mjs inspect examples/pump.fork
+node forkfile.mjs compare examples/pump.fork -o plans
+```
+
+`inspect` shows the saved prompt, choices, memory, stack and open files without running the model. `compare` runs all three plans in separate instances of the same EPANET simulation.
+
+| Pump 9 for three hours | Tank 2 at 03:00 | US gallons pumped | Energy used |
+| --- | ---: | ---: | ---: |
+| `stop` | 105.84 ft | 0 | 0.00 kWh |
+| `auto` | 111.91 ft | 90,933 | 74.75 kWh |
+| `run` | 127.99 ft | 331,951 | 288.33 kWh |
+
+Try a single branch again. Or pipe an answer, even one the sender didn't list, if the model accepts it. This one reads a single character.
+
+```sh
+node forkfile.mjs resume examples/pump.fork stop -o again
+cmp plans/stop/files/tank.csv again/files/tank.csv
+printf 'a\n' | node forkfile.mjs resume examples/pump.fork --stdin -o my-plan
+cmp plans/auto/stdout my-plan/stdout
+```
+
+Both comparisons should be silent. The terminal shows just the continuation on `resume`. Open `plans/run/files/tank.csv` to see the history already written at midnight followed by the new trajectory. The first 5,424 bytes are the same in every branch.
+
+Each output path must be new. A branch contains full `stdout` and `stderr`, the final virtual directory in `files/`, and `report.json` with source and file hashes, host counters and variable timings. Opening the checkpoint again ignores past branch directories.
+
+**Another model** uses Physac to settle twelve marbles above a sliding gate. After 1,300 steps, choose the opening for the next 560. Hold, narrow and wide deliver **0, 2 and 9** marbles respectively. The trajectories are in `tray/*/files/positions.csv`.
+
+```sh
+node forkfile.mjs compare examples/hopper.fork -o tray
+```
+
+Both examples are teaching models. [Build instructions, sources, changes and license notices](examples/README.md) accompany the snapshots.
+
+## Capture an existing program
+
+Start with a trusted, single-threaded **wasm32-wasi Preview 1 command** that exports `_start` and `memory`. The sender also needs Binaryen's `wasm-opt` on PATH. We used Binaryen 108. If your program already asks for input at the decision, you may need no code changes. For a simulation library, write a small driver that advances the model and asks the question. A typical decision looks like this.
+
+```c
+printf("Hour %d. Open gate 1 or 2?\n", hour);
+fflush(stdout);
+int answer = getchar();
+/* Continue using the existing solver, locals and open files. */
+```
+
+The safe point is **the next positive-length WASI read on stdin after the supplied prefix runs out**. Capture stops inside that read before returning an answer. Put the question before the read and flush it so the recipient sees it. The read can be inside a nested call. No application checkpoint functions are needed.
+
+Put a case file alongside any explicit inputs. For instance, a command that uses `demand.csv` could have this `case.json`.
+
+```json
+{
+  "title": "Crossing",
+  "moment": "Hour 8. Choose a gate.",
+  "choices": {"east": "1\n", "west": "2\n"},
+  "files": {"demand.csv": "demand.csv"},
+  "args": [],
+  "seed": 42,
+  "prefix": ""
+}
+```
+
+- Supply a title, moment and at least two distinct UTF-8 answer strings. Include newlines if needed. Choice names become directory names. Use short, distinct, portable names.
+- `files` maps virtual names to regular files beside the case. Omit it for an empty directory. Use flat names, without absolute paths, parent paths or symlinks.
+- Optional `args` follows the fixed program name `simulation`. `seed` is a nonzero unsigned 32-bit integer, default 1. `notices` is optional text shown during inspection.
+- Optional `prefix` is text for earlier prompts. The host returns prefix and answer in separate reads, even in a full run. Allow for libc buffering. After the answer, further reads see EOF. Use `--stdin` in place of a choice to pipe up to 1 MiB of exact answer bytes.
+
+```sh
+node forkfile.mjs capture sim.wasm case.json -o crossing.fork
+node forkfile.mjs inspect crossing.fork
+node forkfile.mjs resume crossing.fork east -o from-hour-eight
+node forkfile.mjs run sim.wasm case.json east -o from-zero
+diff -r from-hour-eight/files from-zero/files
+cmp from-hour-eight/stdout from-zero/stdout
+cmp from-hour-eight/stderr from-zero/stderr
+```
+
+Check **each** choice against `run`, which executes the original Wasm without instrumentation in the same virtual environment. Then send the one `.fork` to someone with the reader. Keep the applicable licenses with your software. If a model never reaches an unanswered read, capture fails. A trap, failed rewind or nonzero guest exit stops the branch. There is no fallback that runs the warmup again.
+
+## What travels
+
+Forkfile uses Binaryen Asyncify to put the suspended Wasm frames, including live locals, into bytes. The file holds the transformed program, stack, linear memory, mutable globals, pending read, deterministic host state and virtual files. A new instance reconstructs the stack before answering the read. The sender's OS processes, native addresses and installed libraries stay behind.
+
+The supported profile has one unshared wasm32 memory, scalar instructions, static function tables and a small virtual WASI host. The host provides a logical clock, seeded random stream, empty environment and private in-memory files. Native executables, implicit Wasm start functions, mutable tables, threads, sockets, devices, directory trees and real-time services are outside this profile. The reader checks the module before execution. [Runtime and format details](FORMAT.md) explain limits and portability.
+
+**Treat every checkpoint as executable and potentially sensitive.** Only run trusted programs and files. The guest has no imports for ambient host resources. The runtime does not defend against malicious programs, resource exhaustion or engine flaws. A digest checks transfer integrity. It cannot identify the sender. The whole memory image can include stale bytes, prior inputs and data removed from files. Use only information you can share.
+
+## Reproduce and measure
+
+```sh
+node tests/check.mjs
+# Also compile and capture a fixture, with WASI_CC and wasm-opt configured
+node tests/check.mjs --build
+# After building the pump example
+node tests/measure.mjs pump.wasm examples/pump/case.json examples/pump.fork
+```
+
+The build test holds distinct values in nested calls, consumes and unlinks an input before capture, then tests decisions chosen after capture. It also exercises memory growth, open file offsets, buffered writes, guest and host random state, logical time and failure cases.
+
+The measurement alternates full runs and resumptions in fresh processes, comparing both streams and every file. Use whole-process `wall` for recipient latency. Internal times omit launch, output writes and shutdown. Resuming saves simulation work but adds decoding, instantiation and stack restoration. A compressed model and its inputs may be smaller, and a short native rerun may be faster. The main benefit is arriving at the same running decision with the warmup already complete.

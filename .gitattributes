@@ -1,0 +1,7 @@
+*.fork binary
+examples/pump/Net1.inp -text
+examples/pump/LICENSE -text
+examples/pump/AUTHORS -text
+examples/pump/wasi.patch -text
+examples/hopper/physac.h -text
+examples/licenses/*.txt -text

@@ -1,0 +1,76 @@
+--- a/epanet.c
++++ b/epanet.c
+@@ -64,9 +64,7 @@
+     if (p->Openflag) {
+       EN_close(p);
+     }
+-    remove(p->TmpHydFname);
+-    remove(p->TmpOutFname);
+-    remove(p->TmpStatFname);
++    // EN_NOSAVE only. No temporary files created.
+     free(p);
+     return 0;
+ }
+--- a/project.c
++++ b/project.c
+@@ -1558,38 +1558,8 @@
+ //           or a blank name if an error occurs.
+ //----------------------------------------------------------------
+ {
+-#ifdef _WIN32
+-
+-    char* name = NULL;
+-
+-    // --- use Windows _tempnam function to get a pointer to an
+-    //     unused file name that begins with "en"
+-    strcpy(fname, "");
+-    name = _tempnam(NULL, "en");
+-    if (name)
+-    {
+-        // --- copy the file name to fname
+-        if (strlen(name) < MAXFNAME) strncpy(fname, name, MAXFNAME);
+-
+-        // --- free the pointer returned by _tempnam
+-        free(name);
+-    }
+-    // --- for non-Windows systems:
+-#else
+-    // --- use system function mkstemp() to create a temporary file name
+-/*    
+-    int f = -1;
+-    strcpy(fname, "enXXXXXX");
+-    f = mkstemp(fname);
+-    close(f);
+-    remove(fname);
+-*/
+-    strcpy(fname, "enXXXXXX");
+-    FILE *f = fdopen(mkstemp(fname), "r");
+-    if (f == NULL) strcpy(fname, "");
+-    else fclose(f);
+-    remove(fname);
+-#endif
++    // WASI EN_NOSAVE build has no filesystem scratch names.
++    fname[0] = 0;
+ }
+ 
+ char *xstrcpy(char **s1, const char *s2, const size_t n)
+--- a/report.c
++++ b/report.c
+@@ -201,7 +201,7 @@
+     minor = (version % 10000) / 100;
+     patch = version % 100;
+ 
+-    time(&timer);
++    timer = 0; // Reproducible report metadata (epoch UTC).
+     strcpy(rpt->DateStamp, ctime(&timer));
+     rpt->PageNum = 1;
+     rpt->LineNum = 2;
+@@ -1508,7 +1508,7 @@
+ */
+ {
+     time_t timer;
+-    time(&timer);
++    timer = 0; // Reproducible report metadata (epoch UTC).
+     sprintf(pr->Msg, fmt, ctime(&timer));
+     writeline(pr, pr->Msg);
+ }

@@ -1,0 +1,7 @@
+{
+  "title": "Hopper · Physac 1.1",
+  "moment": "Choose how far to open the gate before the tray leaves.",
+  "choices": {"narrow": "1\n", "wide": "2\n", "hold": "0\n"},
+  "seed": 1701,
+  "notices": "Physics by Victor Fisac, Physac v1.1 (zlib/libpng). Illustrative model."
+}
