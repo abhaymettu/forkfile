@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Forkfile. Everything a recipient needs apart from Node and a trusted .fork.
 import * as fs from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -776,10 +777,12 @@ async function resume(program, record, choice) {
       await file.load(i, true)
     }
   }
-  // Small tails cost less to decode inline. Bound outstanding work across
-  // all files and both streams, regardless of Node's thread pool size.
+  // Small batches and single-CPU processes finish faster inline. The
+  // worker pool size alone does not tell us how many CPUs can run it.
   const width = 4
-  if (pending.length >= 2 * width) await Promise.all(Array.from({length: width}, drain))
+  if (pending.length >= 2 * width && availableParallelism() > 1) {
+    await Promise.all(Array.from({length: width}, drain))
+  }
   return complete(branch)
 }
 

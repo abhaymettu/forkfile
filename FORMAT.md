@@ -88,7 +88,7 @@ A branch has its own writable storage and block index. A read expands the touche
 
 ### Completing a branch
 
-The guest and its file operations stay synchronous. After the guest exits successfully, the CLI can ask Node to decompress up to four independent blocks at a time across all remaining files and streams. Small batches run inline. Each result goes into its original byte range after its length is checked. The CLI finishes expansion before creating the branch directory. The exported JavaScript `execute` function stays synchronous.
+The guest and its file operations stay synchronous. After the guest exits successfully, the CLI can ask Node to decompress up to four independent blocks at a time across all remaining files and streams. Batches of fewer than eight compressed blocks run inline. Larger batches also run inline when Node’s `os.availableParallelism()` reports one available CPU. This is a scheduling estimate. A host can limit CPU time without changing the count. A single libuv worker can still overlap with JavaScript on another CPU. Each result goes into its original byte range after its length is checked. The CLI finishes expansion before creating the branch directory. The exported JavaScript `execute` function stays synchronous.
 
 For files of at least 1 MiB, the CLI hashes the final bytes while writing them. It waits for each file to close, writes both streams and then writes the report. A failed write can leave a partial directory. The command reports failure and you should use a fresh destination on retry. `compare` uses those same hashes to identify files that differ. Every branch completes its own export. There are no extra process, worker or filesystem permissions to enable.
 

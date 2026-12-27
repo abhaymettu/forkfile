@@ -315,6 +315,29 @@ function historyLimit(build) {
   log.write('XY', 8)
   assert.deepEqual(bytes.subarray(0,log.length), log)
   assert.ok(bytes.subarray(log.length).every(b => b === 0))
+  // Exercise both scheduling choices on any host, even with one libuv worker.
+  for (const cpus of [1, 2]) {
+    write('cpus.mjs', `
+      import assert from 'node:assert/strict'
+      import os from 'node:os'
+      import zlib from 'node:zlib'
+      import {syncBuiltinESMExports} from 'node:module'
+      os.availableParallelism = () => ${cpus}
+      const decode = zlib.brotliDecompress
+      let asyncDecode = false
+      zlib.brotliDecompress = (...args) => {
+        asyncDecode = true
+        return decode(...args)
+      }
+      syncBuiltinESMExports()
+      process.on('exit', () => assert.equal(asyncDecode, ${cpus > 1}))
+    `)
+    const out = 'cpus-' + cpus
+    command(process.execPath, ['--import','./cpus.mjs',cli,'resume','filled.fork','exact','-o',out],
+      0, undefined, {PATH: path('absent'), UV_THREADPOOL_SIZE: '1'})
+    compare(out, 'at-limit')
+  }
+
   // Give an untouched interior block a valid digest but the wrong expanded
   // length. The completed run must fail before creating any output.
   const end = 45 + filled.readUInt32LE(41)
